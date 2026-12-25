@@ -1,0 +1,83 @@
+---
+name: herdr-fanout
+description: "Use when fanning out prompts to Herdr panes or agents."
+version: 1.0.0
+author: Hermes Agent
+license: MIT
+metadata:
+  hermes:
+    tags: [herdr, fanout, worktree, codex, review, parallel]
+    category: software-development
+    related_skills: [herdr, requesting-code-review, github]
+---
+
+# herdr-fanout
+
+Non-blocking prompt fan-out to Herdr workers. The tool lives in this skill:
+`scripts/herdr-fanout` (also on PATH as `herdr-fanout` via the
+`~/.local/bin/herdr-fanout` symlink). Reference docs: `references/HERDR-FANOUT.md`
+in this skill (read the relevant section before unusual flags; this skill
+holds the workflow and pitfalls only).
+
+## When to Use
+
+Use for: several coding jobs at once, per-job git worktree isolation,
+fresh-eyes reviewer panes, tracked wait/status/merge/remove. Do not use for a
+single prompt, ordinary background commands, or reads (`herdr agent read`).
+
+## Workflow
+
+1. Prefer JSON job files (`{"vars": {...}, "jobs": [...]}`) over repeated
+   CLI flags. Templated fields: `worktree`, `spawn`, `spawn_kind`, `spawn_label`,
+   `review_pane`, `review_prompt`, `prompt`, `cwd`. Late builtins: `{{id}}`,
+   `{{worktree_path}}`, `{{worktree_branch}}`, `{{worktree_repo}}`.
+2. Spawn mode (`"spawn": "codex"`) gives true isolation: fresh workspace whose
+   root pane cwd is a fresh worktree. Requires `worktree`; omit `pane`.
+3. Submit: `herdr-fanout submit --file FILE` (non-blocking).
+4. Babysit: `wait --timeout N --poll-ms 5000`, then `status [--id]`.
+   - `needs` = agent blocked on an approval/question prompt. Inspect the pane
+     (`herdr agent read <pane> --source visible --lines 30`), verify the
+     command is safe/intended, then answer it in the pane (e.g.
+     `herdr agent send-keys <pane> y`). Fan-out itself never answers.
+   - After answering, just run `wait` or `status` again: `needs` records are
+     re-checked and resume when the live agent moved on. No state surgery.
+   - `status`/`wait` only see live agent state; a finished worker stays `done`
+     even if its review could not start (review_status reports the reason).
+5. Review children settle into the parent: PASS -> `accepted`, FAIL -> `needs`.
+6. Integrate only explicitly: `worktree merge --id ID` (one branch at a time,
+   re-run build/tests after each), then
+   `worktree remove --id ID --close-workspace --delete-branch`. Never merges
+   or deletes automatically.
+
+## Pitfalls
+
+- JSON rules: every root pane id (`review_pane`, `pane`) must be unique across
+  the batch and must not be a pane id a spawned workspace will get — spawned
+  workspaces take new `wN` ids, so never reuse a workspace-style id for a
+  reviewer. Distinct reviewer panes per job: duplicate reviewer panes in one
+  submit are refused.
+- Reviewer panes must actually exist and hold an agent when the review starts.
+  `agent_not_found` means the pane vanished (closed pane/session), not a fanout
+  bug; recreate the reviewer (prefer a workspace or a pane outside the user's
+  working tab) and resubmit/reset that row.
+- Codex specifics now automatic in submit: missing/empty worktree repo is
+  bootstrapped (mkdir + git init + empty initial commit), and `--spawn-kind
+  codex` appends the repo root's trust entry to `${CODEX_HOME:-~/.codex}/config.toml`
+  so `agent start` does not stall on Codex's folder-trust prompt. Do not
+  hand-edit these unless investigating a failure.
+- Reviewer agents often block on running `npm test`/`build` in a worktree
+  (sandbox read-only outside their cwd). That is a normal approval prompt;
+  inspect and answer, then re-run `status`/`wait`.
+- Coherence: parallel workers on one repo must own disjoint files (state the
+  file lists in each prompt/review prompt) or the second merge conflicts.
+- Never set `HERDR_FANOUT_STATE` in the persistent shell; background waiters
+  read a different state file. Scope overrides inline on one command.
+- Never edit, commit, or merge in a worktree while its agent is live/blocked
+  (split-brain); answer it or stop it first.
+- State lives at `~/.local/state/herdr-fanout/state.json`; worktrees under
+  `~/.local/state/herdr-fanout/worktrees/<id>`. Delete stale failed worktrees
+  with `worktree remove --id ID --force`, not by hand unless git no longer
+  tracks them (then `rm -rf` the orphan dir).
+- Tests for the script live in `scripts/test_herdr-fanout-worktree.py`
+  (stub `herdr`, real temp git repos): run `/usr/bin/python3` on it after any
+  edit to the script.

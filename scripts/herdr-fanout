@@ -1,0 +1,2569 @@
+#!/usr/bin/python3
+"""herdr-fanout -- non-blocking concurrent prompt fan-out for Herdr panes.
+
+Usage:
+  herdr-fanout submit [--force] [--review-pane PANE] [--review-prompt TEXT]
+                      [--cwd PATH] [--worktree REPO] [--worktree-base REF]
+                      [--spawn [--spawn-kind KIND] [--spawn-label LABEL]]
+                      [--var NAME=VALUE ...]
+                      (--pane PANE --prompt TEXT | --prompt TEXT | --file JSON) [...]
+  herdr-fanout status [--id ID | --pane PANE] [--stall-seconds N] [--json]
+  herdr-fanout wait [--id ID | --pane PANE] [--any] [--timeout MS]
+                    [--poll-ms MS] [--stall-seconds N] [--json]
+  herdr-fanout list [--json]
+  herdr-fanout clean [--hours N | --all] [--json]
+  herdr-fanout worktree list [--id ID] [--json]
+  herdr-fanout worktree remove --id ID [--force] [--delete-branch] [--close-workspace]
+  herdr-fanout worktree merge --id ID [--no-ff | --ff]
+  herdr-fanout --help
+
+Records are append-only: settled records are frozen and never refreshed from
+live pane state. State lives in ~/.local/state/herdr-fanout/state.json
+(HERDR_FANOUT_STATE overrides). All Herdr operations shell out to `herdr` CLI.
+No jq required, no eval, no shell. Never answers blocked agents, never re-sends
+a prompt automatically.
+
+Exit codes:
+  0  success / clean settlement (done, idle, accepted)
+  1  submit failure/refusal, or wait saw needs/error/stopped/stalled
+  2  CLI usage error (argparse)
+  3  wait timed out on one or more records
+"""
+
+import argparse
+import concurrent.futures
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+STATE_ENV = "HERDR_FANOUT_STATE"
+STALL_ENV = "HERDR_FANOUT_STALL_SECONDS"
+WORKTREE_ROOT_ENV = "HERDR_FANOUT_WORKTREE_ROOT"
+DEFAULT_STATE = Path("~/.local/state/herdr-fanout/state.json")
+DEFAULT_WORKTREE_ROOT = Path("~/.local/state/herdr-fanout/worktrees")
+DEFAULT_WORKTREE_BASE = "HEAD"
+PANE_RE = re.compile(r"^[A-Za-z0-9_-]+:p[A-Za-z0-9_-]+$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+REVIEW_PASS_RE = re.compile(r"^\s*REVIEW:\s*PASS\b", re.IGNORECASE)
+REVIEW_FAIL_RE = re.compile(r"^\s*REVIEW:\s*FAIL:?\s*(.*)$", re.IGNORECASE)
+
+# Template/variable support (JSON --file jobs only). A placeholder is `{{name}}`
+# with optional surrounding spaces/tabs; names match [A-Za-z_][A-Za-z0-9_]*.
+# Substitution is a single literal pass: no expressions, conditionals, loops,
+# recursion, or escaping. `{{` is reserved inside JSON job strings.
+TEMPLATE_RE = re.compile(r"\{\{[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\}\}")
+VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class UsageError(Exception):
+    """CLI usage error (argparse-style): reported with exit code 2."""
+
+
+SUBMIT_VERIFY_SEC = 5.0
+SUBMIT_POLL_SEC = 0.4
+WAIT_DEFAULT_TIMEOUT_MS = 60000
+WAIT_DEFAULT_POLL_MS = 1500
+DEFAULT_STALL_SECONDS = 300.0
+
+ACTIVE = frozenset({"submitted_unverified", "working", "reviewing"})
+SETTLED = frozenset({"done", "idle", "needs", "error", "timeout", "stopped", "stalled",
+                     "accepted", "blocked"})  # "blocked" is legacy settled status
+ATTENTION = frozenset({"needs", "error", "stopped", "stalled", "blocked"})
+CLEAN_DONE = frozenset({"done", "idle", "accepted"})
+
+EXIT_OK = 0
+EXIT_ATTENTION = 1
+EXIT_USAGE = 2
+EXIT_TIMEOUT = 3
+
+KEYWORDS = (
+    "approve", "allow", "deny", "permission", "dangerous",
+    "question", "type your answer", "hermes needs your",
+    "trust", "sign in", "signed out", "log in", "login",
+)
+
+
+def state_path():
+    raw = os.environ.get(STATE_ENV)
+    if raw:
+        return Path(raw).expanduser()
+    return DEFAULT_STATE.expanduser()
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso(value):
+    if not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def new_id():
+    return "f" + uuid.uuid4().hex[:8]
+
+
+def compact(text, limit=200):
+    text = ANSI_RE.sub("", str(text))
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    return text
+
+
+def effective_status(rec):
+    """Legacy 'blocked' records behave as 'needs' without rewriting them."""
+    status = rec.get("status")
+    return "needs" if status == "blocked" else status
+
+
+def is_settled(rec):
+    return rec.get("status") in SETTLED
+
+
+def stall_seconds(cli_value=None):
+    if cli_value is not None:
+        return max(0.0, float(cli_value))
+    env = os.environ.get(STALL_ENV)
+    if env is not None:
+        try:
+            return max(0.0, float(env))
+        except ValueError:
+            pass
+    return DEFAULT_STALL_SECONDS
+
+
+def validate_pane(pane):
+    if not isinstance(pane, str) or not PANE_RE.match(pane):
+        raise ValueError(
+            f"target {pane!r} is not a pane ID (expected <workspace>:pN such as w3:p1; "
+            "agent names are not accepted)"
+        )
+    if "\x00" in pane:
+        raise ValueError("pane ID contains NUL")
+    return pane
+
+
+def validate_prompt(prompt):
+    if not isinstance(prompt, str):
+        raise ValueError("prompt must be a string")
+    if "\x00" in prompt:
+        raise ValueError("prompt contains NUL")
+    return prompt
+
+
+def scalar_to_text(value):
+    """Stringify a variable value (bool -> true/false, others via str)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+
+def render_template(text, var_map):
+    """Single-pass literal `{{name}}` substitution.
+
+    Returns (rendered, missing). `rendered` is the substituted string, or None
+    when one or more placeholder names are absent from `var_map`; `missing` is
+    the sorted list of those unresolved names. Non-strings pass through.
+    """
+    if not isinstance(text, str):
+        return text, []
+    missing = []
+
+    def repl(match):
+        name = match.group(1)
+        if name in var_map:
+            return scalar_to_text(var_map[name])
+        missing.append(name)
+        return match.group(0)
+
+    rendered = TEMPLATE_RE.sub(repl, text)
+    if missing:
+        return None, sorted(set(missing))
+    return rendered, []
+
+
+def validate_var_object(raw, where):
+    """Validate a JSON "vars" object: string names, string/number/bool values."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise UsageError(f"{where}: \"vars\" must be a JSON object")
+    out = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not VAR_NAME_RE.match(key):
+            raise UsageError(
+                f"{where}: invalid variable name {key!r} "
+                "(must match [A-Za-z_][A-Za-z0-9_]*)")
+        if isinstance(value, (str, bool, int, float)):
+            out[key] = value
+        else:
+            raise UsageError(
+                f"{where}: variable {key!r} must be a string, number or boolean")
+    return out
+
+
+def parse_cli_vars(items):
+    """Parse repeatable --var NAME=VALUE flags (value may be empty)."""
+    out = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise UsageError(f"--var {raw!r} is not NAME=VALUE")
+        name, value = raw.split("=", 1)
+        if not VAR_NAME_RE.match(name):
+            raise UsageError(
+                f"--var name {name!r} is invalid (must match [A-Za-z_][A-Za-z0-9_]*)")
+        out[name] = value
+    return out
+
+
+def builtin_vars(rec):
+    """Per-job builtin variables resolved late, after ids/worktrees are known."""
+    return {
+        "id": rec.get("id") or "",
+        "pane": rec.get("pane_id") or "",
+        "workspace_id": rec.get("workspace") or "",
+        "workspace": rec.get("workspace") or "",
+        "cwd": rec.get("cwd") or rec.get("worktree_path") or "",
+        "worktree_repo": rec.get("worktree_repo") or "",
+        "worktree_path": rec.get("worktree_path") or "",
+        "worktree_branch": rec.get("worktree_branch") or "",
+        "worktree_base": rec.get("worktree_base") or "",
+        "spawned_workspace_id": rec.get("spawned_workspace_id") or "",
+        "spawned_pane_id": rec.get("spawned_pane_id") or "",
+        "spawned_agent_name": rec.get("spawned_agent_name") or "",
+    }
+
+
+def template_context(var_map, rec):
+    """User vars plus late builtins; an explicit user var shadows a builtin."""
+    ctx = dict(builtin_vars(rec))
+    ctx.update(var_map or {})
+    return ctx
+
+
+def git_run(args, repo=None, timeout=30.0):
+    cmd = ["git"]
+    if repo is not None:
+        cmd.extend(["-C", str(repo)])
+    cmd.extend(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        return 127, "", "git not found in PATH"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"git {' '.join(args)} timed out after {timeout}s"
+    except OSError as exc:
+        return 126, "", str(exc)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def worktree_root():
+    raw = os.environ.get(WORKTREE_ROOT_ENV)
+    path = Path(raw).expanduser() if raw else DEFAULT_WORKTREE_ROOT.expanduser()
+    return path.resolve(strict=False)
+
+
+def validate_cwd(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("cwd must be a non-empty path string")
+    try:
+        path = Path(raw).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"cwd {raw!r} is not an existing directory: {exc}") from exc
+    if not path.is_dir():
+        raise ValueError(f"cwd {raw!r} is not an existing directory")
+    return str(path)
+
+
+def validate_worktree_repo(raw):
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("worktree repo must be a non-empty path string")
+    try:
+        candidate = Path(raw).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"worktree repo {raw!r} is not an accessible directory: {exc}") from exc
+    if not candidate.is_dir():
+        raise ValueError(f"worktree repo {raw!r} is not a directory")
+    code, out, err = git_run(["rev-parse", "--is-inside-work-tree"], candidate)
+    if code != 0 or out.strip() != "true":
+        detail = compact(err.strip() or out.strip() or f"git exited {code}", 200)
+        raise ValueError(f"worktree repo {raw!r} is not inside a git work tree ({detail})")
+    code, out, err = git_run(["rev-parse", "--show-toplevel"], candidate)
+    if code != 0 or not out.strip():
+        detail = compact(err.strip() or out.strip() or f"git exited {code}", 200)
+        raise ValueError(f"worktree repo {raw!r} has no git work-tree top level ({detail})")
+    top = Path(out.strip()).resolve(strict=True)
+    if not top.is_dir():
+        raise ValueError(f"worktree repo top level {top} is not a directory")
+    return str(top)
+
+
+def prepare_worktree_repo(raw):
+    """Validate a worktree repo, bootstrapping a missing or empty directory.
+
+    A path that does not exist yet (or is an empty directory) is created as a
+    fresh git repository with one empty `Initial commit`, so a job can start
+    from a brand-new project directory. Existing non-git content is never
+    touched: a non-empty directory that is not a git work tree still fails
+    validation. Returns (toplevel, bootstrap_note_or_None).
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("worktree repo must be a non-empty path string")
+    try:
+        candidate = Path(raw).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"worktree repo {raw!r} cannot be resolved: {exc}") from exc
+
+    needs_bootstrap = False
+    if not candidate.exists():
+        needs_bootstrap = True
+    elif candidate.is_dir():
+        try:
+            needs_bootstrap = not any(candidate.iterdir())
+        except OSError:
+            needs_bootstrap = False
+
+    note = None
+    if needs_bootstrap:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(
+                f"cannot create worktree repo directory {candidate}: {exc}") from exc
+        code, out, err = git_run(["init", "-q"], candidate)
+        if code != 0:
+            detail = compact(err.strip() or out.strip() or f"git exited {code}", 200)
+            raise ValueError(f"git init failed in {candidate}: {detail}")
+        code, out, err = git_run(
+            ["commit", "-q", "--allow-empty", "-m", "Initial commit"], candidate
+        )
+        if code != 0:
+            detail = compact(err.strip() or out.strip() or f"git exited {code}", 200)
+            raise ValueError(f"initial commit failed in {candidate}: {detail}")
+        note = "created directory, ran git init, committed an empty Initial commit"
+
+    top = validate_worktree_repo(raw)
+    return top, note
+
+
+def git_branch_exists(repo, branch):
+    code, _out, _err = git_run(
+        ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], repo
+    )
+    return code == 0
+
+
+def create_worktree(repo, record_id, base):
+    if not isinstance(base, str) or not base:
+        raise ValueError("worktree base must be a non-empty git ref")
+    code, out, err = git_run(
+        ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], repo
+    )
+    if code != 0 or not out.strip():
+        detail = compact(err.strip() or f"git exited {code}", 200)
+        raise ValueError(f"worktree base {base!r} is not a valid commit/ref ({detail})")
+    base_commit = out.strip()
+
+    root = worktree_root()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"cannot create worktree root {root}: {exc}") from exc
+    if not root.is_dir():
+        raise ValueError(f"worktree root {root} is not a directory")
+
+    for suffix in range(1, 1001):
+        name = record_id if suffix == 1 else f"{record_id}-{suffix}"
+        path = root / name
+        branch = f"herdr-fanout/{name}"
+        if os.path.lexists(path) or git_branch_exists(repo, branch):
+            continue
+        code, out, err = git_run(
+            ["worktree", "add", "-b", branch, str(path), base], repo, timeout=60.0
+        )
+        if code == 0:
+            return str(path), branch, base_commit
+        detail = compact(err.strip() or out.strip() or f"git exited {code}", 300)
+        low = detail.lower()
+        collision = (os.path.lexists(path) or git_branch_exists(repo, branch)
+                     or "already exists" in low or "already checked out" in low)
+        if collision:
+            continue
+        raise ValueError(f"git worktree add failed: {detail}")
+    raise ValueError("could not find a free worktree path and branch name after 1000 attempts")
+
+
+def worktree_prompt(original, path, branch, repo):
+    return (
+        f"Work only inside the git worktree at {path} on branch {branch}.\n"
+        f"Do not modify the original repository checkout at {repo}.\n"
+        f"Run all commands from {path}.\n\n"
+        f"{original}"
+    )
+
+
+def spawned_worktree_prompt(original, path, branch):
+    """Prompt for a SPAWN job: the pane cwd already IS the worktree."""
+    return (
+        f"You are already running inside the git worktree at {path} on branch {branch};\n"
+        f"the pane working directory is that worktree, so run commands directly here.\n"
+        f"Do not modify any other checkout.\n\n"
+        f"{original}"
+    )
+
+
+def review_target_context(rec):
+    worktree_path = rec.get("worktree_path")
+    cwd = rec.get("cwd")
+    if worktree_path:
+        lines = [f"Target directory to inspect: {worktree_path}"]
+        branch = rec.get("worktree_branch")
+        if branch:
+            lines.append(f"Worker worktree branch: {branch}")
+        repo = rec.get("worktree_repo")
+        if repo:
+            lines.append(f"Original repository checkout (do not modify): {repo}")
+        return "\n".join(lines) + "\n\n"
+    if cwd:
+        return f"Target directory to inspect: {cwd}\n\n"
+    return "Target directory to inspect: the worker's current/default directory\n\n"
+
+
+def default_review_prompt(original, target_rec=None):
+    context = review_target_context(target_rec or {})
+    return (
+        "Fresh-eyes review of a completed worker task.\n"
+        f"{context}"
+        "Original task prompt:\n"
+        f"{original}\n\n"
+        "Inspect the resulting files and working tree to verify the work was "
+        "actually completed correctly. Read-only review: do not modify files "
+        "or answer any approval prompts.\n"
+        "Your final answer MUST end with a line exactly:\n"
+        "REVIEW: PASS\n"
+        "or\n"
+        "REVIEW: FAIL: <short reason>\n"
+    )
+
+
+def custom_review_prompt(prompt, target_rec):
+    return f"{review_target_context(target_rec)}{prompt}"
+
+
+# ---------------------------------------------------------------------------
+# herdr CLI bridge -- JSON on stdout for success, JSON on stderr for errors
+# ---------------------------------------------------------------------------
+
+def herdr_call_raw(args, timeout=10.0):
+    """Return (ok, stdout, stderr, note). Never raises on CLI failure."""
+    try:
+        proc = subprocess.run(
+            ["herdr"] + list(args),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False, "", "", "herdr CLI not found in PATH"
+    except subprocess.TimeoutExpired:
+        return False, "", "", f"herdr {' '.join(args)} timed out after {timeout}s"
+    except OSError as exc:
+        return False, "", "", str(exc)
+    return proc.returncode == 0, proc.stdout, proc.stderr, (
+        "" if proc.returncode == 0 else f"exit {proc.returncode}"
+    )
+
+
+def herdr_call(args, timeout=10.0):
+    """Return (ok, data, error_code, error_message). Never raises on CLI failure."""
+    ok, stdout, stderr, note = herdr_call_raw(args, timeout=timeout)
+    if ok:
+        try:
+            return True, json.loads(stdout), None, None
+        except (ValueError, TypeError):
+            return False, None, "invalid_json", f"stdout was not JSON: {compact(stdout, 200)!r}"
+    try:
+        payload = json.loads(stderr)
+    except (ValueError, TypeError):
+        payload = None
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            return False, None, str(err.get("code") or "herdr_error"), str(
+                err.get("message") or "herdr returned an error"
+            )
+        return False, None, "herdr_error", str(payload)
+    msg = stderr.strip() or stdout.strip() or note
+    return False, None, f"exit_{note or '1'}", compact(msg, 300)
+
+
+def extract_agent(payload):
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("result")
+    if isinstance(result, dict):
+        agent = result.get("agent")
+        if isinstance(agent, dict):
+            return agent
+        if "agent_status" in result or "pane_id" in result:
+            return result
+    if isinstance(payload.get("agent"), dict):
+        return payload["agent"]
+    return None
+
+
+def agent_get(pane, timeout=5.0):
+    ok, payload, code, msg = herdr_call(["agent", "get", pane], timeout=timeout)
+    if not ok:
+        return None, code, msg
+    agent = extract_agent(payload)
+    if agent is None:
+        return None, "missing_agent", "agent get response contained no agent object"
+    return agent, None, None
+
+
+def pane_screen_fp(pane, timeout=5.0):
+    """Short fingerprint of the visible pane, used to tell real progress from silence."""
+    ok, out, _err, _note = herdr_call_raw(
+        ["agent", "read", pane, "--source", "visible", "--lines", "12"], timeout=timeout
+    )
+    if not ok or not out:
+        return None
+    text = ANSI_RE.sub("", out)
+    text = re.sub(r"\s+", " ", text).strip()
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------------
+# SPAWN mode: a fresh Herdr workspace rooted at the worktree + a fresh agent
+# ---------------------------------------------------------------------------
+
+def extract_creation(payload):
+    """Pull workspace_id / tab_id / root pane_id from a `workspace create` reply."""
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    ws = result.get("workspace") if isinstance(result.get("workspace"), dict) else None
+    tab = result.get("tab") if isinstance(result.get("tab"), dict) else None
+    pane = result.get("root_pane") if isinstance(result.get("root_pane"), dict) else None
+    ws_id = (ws or {}).get("workspace_id") or (ws or {}).get("id")
+    tab_id = (tab or {}).get("tab_id") or (tab or {}).get("id")
+    pane_id = (pane or {}).get("pane_id") or (pane or {}).get("id")
+    return {"workspace_id": ws_id, "tab_id": tab_id, "pane_id": pane_id}
+
+
+def workspace_exists(workspace_id):
+    """True / False / None (None = could not determine)."""
+    if not workspace_id:
+        return None
+    ok, payload, _code, _msg = herdr_call(["workspace", "list"], timeout=10.0)
+    if not ok:
+        return None
+    result = payload.get("result") if isinstance(payload, dict) else payload
+    if isinstance(result, dict):
+        items = result.get("workspaces")
+        if items is None:
+            items = result.get("items")
+    else:
+        items = result
+    if not isinstance(items, list):
+        return None
+    for ws in items:
+        if isinstance(ws, dict) and (ws.get("workspace_id") or ws.get("id")) == workspace_id:
+            return True
+    return False
+
+
+def close_spawned_workspace(workspace_id):
+    """Best-effort close of a workspace fanout itself created. Returns (closed, note)."""
+    if not workspace_id:
+        return False, "no spawned workspace id to close"
+    ok, _payload, code, msg = herdr_call(["workspace", "close", workspace_id], timeout=15.0)
+    if ok:
+        return True, f"closed spawned workspace {workspace_id}"
+    low = (msg or "").lower()
+    if code == "workspace_not_found" or "not found" in low or "does not exist" in low:
+        return True, f"spawned workspace {workspace_id} already gone"
+    return False, f"close {workspace_id} failed: {code}: {msg}"
+
+
+def codex_main_repo_root(path):
+    """Main repository root for a checkout or linked worktree, or None."""
+    code, out, err = git_run(["rev-parse", "--git-common-dir"], path)
+    if code != 0 or not out.strip():
+        return None
+    common = Path(out.strip())
+    if not common.is_absolute():
+        common = Path(path) / common
+    common = common.resolve(strict=False)
+    if common.name == ".git":
+        return str(common.parent)
+    return str(common)
+
+
+def ensure_codex_folder_trust(repo_root):
+    """Make Codex trust repo_root so a spawned agent does not stall on startup.
+
+    Codex asks 'Trust this folder?' the first time it starts inside a git
+    repository root it does not know; Herdr reports that prompt as `blocked`
+    and `agent start` returns `agent_not_ready`. Every fanout worktree shares
+    its repository root with the main checkout, so one `[projects."<root>"]`
+    entry per repository is enough. Only appends to the config; never rewrites
+    existing content. Returns (added, note).
+    """
+    if not repo_root:
+        return False, "no repository root to trust"
+    codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+    cfg = codex_home / "config.toml"
+    try:
+        original = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
+    except OSError as exc:
+        return False, f"cannot read {cfg}: {exc}"
+
+    data = None
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(original) if original.strip() else {}
+        except Exception:
+            data = None
+    if data is not None:
+        projects = data.get("projects")
+        entry = projects.get(repo_root) if isinstance(projects, dict) else None
+        if isinstance(entry, dict) and entry.get("trust_level") == "trusted":
+            return False, None
+    elif original.strip():
+        return False, (
+            f"cannot parse {cfg}; add [projects.\"{repo_root}\"] "
+            "trust_level = \"trusted\" manually")
+
+    escaped = repo_root.replace("\\", "\\\\").replace('"', '\\"')
+    addition = f'\n[projects."{escaped}"]\ntrust_level = "trusted"\n'
+    if original and not original.endswith("\n"):
+        addition = "\n" + addition
+    try:
+        codex_home.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(original + addition, encoding="utf-8")
+    except OSError as exc:
+        return False, f"cannot write {cfg}: {exc}"
+    return True, f"added codex folder trust for {repo_root} in {cfg}"
+
+
+def spawn_fanout_workspace(rec, worktree_path, spawn_kind, spawn_label):
+    """Create a workspace (cwd=worktree) and start the agent in its root pane.
+
+    Records the spawned ids on `rec`; on agent-start failure the just-created
+    workspace is closed best-effort so a failed spawn never leaks a live pane.
+    Returns (ok, reason, evidence).
+    """
+    label = (spawn_label or "").strip() or f"fanout-{rec['id']}"
+    agent_name = f"fanout-{rec['id']}"
+    rec["spawn_label"] = label
+    rec["spawn_kind"] = spawn_kind
+
+    if spawn_kind == "codex":
+        repo_root = codex_main_repo_root(worktree_path) or rec.get("worktree_repo")
+        added, trust_note = ensure_codex_folder_trust(repo_root)
+        rec["codex_trust_added"] = bool(added)
+        if trust_note and not added:
+            rec["codex_trust_note"] = compact(trust_note, 200)
+
+    ok, payload, code, msg = herdr_call(
+        ["workspace", "create", "--label", label, "--cwd", worktree_path, "--no-focus"],
+        timeout=30.0,
+    )
+    if not ok:
+        return False, "Workspace create failed", compact(
+            f"herdr workspace create: {code}: {msg}", 200)
+
+    ids = extract_creation(payload) or {}
+    if not ids.get("pane_id"):
+        ws_id = ids.get("workspace_id")
+        note = "no workspace id parsed"
+        if ws_id:
+            closed, note = close_spawned_workspace(ws_id)
+            rec["workspace_closed"] = closed
+            if closed:
+                rec["spawned_workspace_closed_at"] = utcnow()
+        ev = compact(f"workspace create returned no root pane: {compact(str(payload), 140)}", 200)
+        return False, "Workspace create failed", f"{ev}; cleanup: {note}"
+
+    ws_id, tab_id, pane_id = ids["workspace_id"], ids["tab_id"], ids["pane_id"]
+    rec["spawned_workspace_id"] = ws_id
+    rec["spawned_tab_id"] = tab_id
+    rec["spawned_pane_id"] = pane_id
+    rec["spawned_agent_name"] = agent_name
+    rec["pane_id"] = pane_id
+
+    ok, _payload, code, msg = herdr_call(
+        ["agent", "start", agent_name, "--kind", spawn_kind, "--pane", pane_id,
+         "--timeout", "60000"],
+        timeout=70.0,
+    )
+    if not ok:
+        detail = compact(f"herdr agent start: {code}: {msg}", 200)
+        closed, note = close_spawned_workspace(ws_id)
+        rec["workspace_closed"] = closed
+        if closed:
+            rec["spawned_workspace_closed_at"] = utcnow()
+        reason = ("Spawn agent blocked during startup" if code == "agent_not_ready"
+                  else "Spawn agent start failed")
+        return False, reason, f"{detail}; cleanup: {note}"
+
+    rec["spawned"] = True
+    rec["spawned_at"] = utcnow()
+    return True, None, None
+
+
+# ---------------------------------------------------------------------------
+# Attention detection (read-only explain/read; never send keys or answer)
+# ---------------------------------------------------------------------------
+
+def classify_reason(text):
+    low = text.lower()
+    if "trust" in low and any(k in low for k in ("folder", "workspace", "directory", "this")):
+        return "Asks to trust this folder"
+    if any(k in low for k in ("signed out", "sign in", "log in", "login")):
+        return "Signed out"
+    if any(k in low for k in ("question", "type your answer", "hermes needs your")):
+        return "Question for you"
+    if "trust" in low:
+        return "Asks to trust this folder"
+    if any(k in low for k in ("approve", "allow", "deny", "permission", "dangerous")):
+        return "Asks permission"
+    return "Needs your attention"
+
+
+def collect_attention(pane):
+    """Return (reason <=40 chars, evidence <=200 chars) from read-only CLI calls."""
+    parts = []
+    ok, payload, _, _ = herdr_call(["agent", "explain", pane, "--format", "json"], timeout=5.0)
+    if ok and isinstance(payload, dict):
+        src = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+        for key in ("state", "reason", "message", "detail", "hint", "warning",
+                    "fallback_reason", "matched_rule", "visible_blocker"):
+            val = src.get(key)
+            if val is None or val is False or val == "":
+                continue
+            parts.append(f"{key}={compact(val, 70)}")
+
+    ok_r, text, _, _ = herdr_call_raw(
+        ["agent", "read", pane, "--source", "visible", "--lines", "12"], timeout=5.0
+    )
+    if ok_r and text:
+        lines = [compact(line, 160) for line in text.splitlines()]
+        lines = [line for line in lines if line]
+        def score(line):
+            low = line.lower()
+            return (sum(1 for kw in KEYWORDS if kw in low), min(len(line), 140))
+        for line in sorted(lines, key=score, reverse=True)[:3]:
+            if line not in parts:
+                parts.append(line)
+
+    evidence = compact(" | ".join(parts), 200)
+    return classify_reason(evidence), evidence
+
+
+def read_review_verdict(pane):
+    """Return (verdict PASS|FAIL|MISSING, fail_reason, evidence <=200 chars)."""
+    ok, text, stderr, note = herdr_call_raw(
+        ["agent", "read", pane, "--source", "recent-unwrapped", "--lines", "120"],
+        timeout=8.0,
+    )
+    if not ok:
+        return "MISSING", "", compact(f"reviewer read failed: {stderr.strip() or note}", 200)
+    lines = text.splitlines()
+    last = None
+    for idx, line in enumerate(lines):
+        if REVIEW_PASS_RE.match(line):
+            last = (idx, "PASS", "", line.strip())
+        elif REVIEW_FAIL_RE.match(line):
+            m = REVIEW_FAIL_RE.match(line)
+            last = (idx, "FAIL", compact(m.group(1), 120), line.strip())
+    if last is None:
+        return "MISSING", "", "No REVIEW: PASS/FAIL verdict in reviewer output"
+    idx, verdict, reason, line = last
+    prior = [compact(x, 100) for x in lines[max(0, idx - 2):idx] if compact(x, 100)]
+    evidence = compact(f"{line} || " + " | ".join(prior), 200)
+    return verdict, reason, evidence
+
+
+# ---------------------------------------------------------------------------
+# State persistence (outside any git repo; atomic replace + advisory lock)
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def state_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    with open(lock, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def load_state_unlocked(path):
+    if not path.exists():
+        return {"version": 1, "records": []}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get("records"), list):
+            return data
+        if isinstance(data, list):
+            return {"version": 1, "records": data}
+    except (OSError, ValueError) as exc:
+        backup = path.with_name(path.name + f".corrupt-{int(time.time())}")
+        try:
+            shutil.move(str(path), str(backup))
+            print(f"warning: corrupt state moved to {backup} ({exc})", file=sys.stderr)
+        except OSError:
+            pass
+    return {"version": 1, "records": []}
+
+
+def load_state():
+    with state_lock(state_path()):
+        return load_state_unlocked(state_path())
+
+
+def save_state_unlocked(path, state):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, ensure_ascii=False, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def save_state(state):
+    with state_lock(state_path()):
+        save_state_unlocked(state_path(), state)
+
+
+def find_records(state, rid=None, pane=None):
+    records = state.get("records", [])
+    if rid:
+        records = [r for r in records if r.get("id") == rid]
+    if pane:
+        records = [r for r in records if r.get("pane_id") == pane]
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Status derivation for ACTIVE records only
+# ---------------------------------------------------------------------------
+
+def record_from_agent(rec, agent, error=None, settle_on_idle=True,
+                      stall_s=None, require_activity_to_settle=False):
+    """Update an ACTIVE record from fresh `agent get`; return True if settled."""
+    now = utcnow()
+    rec["last_seen_at"] = now
+    if error:
+        if error[0] == "agent_not_found":
+            rec["status"] = "stopped"
+            rec["reason"] = "Agent gone"
+            rec["evidence"] = compact(f"agent get failed: {error[0]}: {error[1]}", 200)
+            rec["result"] = "stopped: agent not found (pane closed or agent exited)"
+            rec["note"] = f"{error[0]}: {error[1]}"
+            return True
+        rec["note"] = f"agent get failed: {error[0]}: {error[1]}"
+        return False
+
+    astat = agent.get("agent_status") or "unknown"
+    rev = agent.get("revision")
+    sseq = agent.get("state_change_seq")
+    cseq = agent.get("completion_seq")
+    rec["last_seen_agent_status"] = astat
+    rec["last_seen_revision"] = rev
+    rec["last_seen_state_change_seq"] = sseq
+    rec["last_seen_completion_seq"] = cseq
+    if agent.get("workspace_id"):
+        rec["workspace"] = agent["workspace_id"]
+    if agent.get("terminal_title_stripped"):
+        rec["label"] = agent["terminal_title_stripped"]
+    elif agent.get("agent"):
+        rec["label"] = agent["agent"]
+
+    changed = False
+    for key, base_key in (
+        ("revision", "baseline_revision"),
+        ("state_change_seq", "baseline_state_change_seq"),
+        ("completion_seq", "baseline_completion_seq"),
+    ):
+        cur, base = agent.get(key), rec.get(base_key)
+        if cur is not None and (base is None or cur != base):
+            changed = True
+    if astat == "working" or changed:
+        rec["activity_seen"] = True
+    if rec.get("baseline_agent_status") and astat != rec["baseline_agent_status"]:
+        rec["activity_seen"] = True
+
+    # Fingerprint (agent_status, revision, state_change_seq) for stall detection.
+    fp = json.dumps([astat, rev, sseq], sort_keys=True)
+    last_change = (parse_iso(rec.get("last_change_at"))
+                   or parse_iso(rec.get("submitted_at")) or parse_iso(now))
+    limit = stall_seconds(stall_s)
+    if fp != rec.get("last_observed_fp"):
+        rec["last_observed_fp"] = fp
+        rec["last_change_at"] = now
+        last_change = parse_iso(now)
+    elapsed = (parse_iso(now) - last_change).total_seconds()
+
+    prev = effective_status(rec)
+    rec["reason"] = ""
+    rec["evidence"] = ""
+
+    if astat == "blocked":
+        reason, evidence = collect_attention(rec["pane_id"])
+        rec["status"] = "needs"
+        rec["reason"] = reason
+        rec["evidence"] = evidence
+        rec["result"] = f"needs: {reason}; NOT answered"
+        rec["note"] = "manual inspection required"
+        return True
+
+    # Post-submit guard: a stale done/idle with no seq change is not completion.
+    if require_activity_to_settle and astat in ("done", "idle") and not rec.get("activity_seen"):
+        rec["status"] = prev if prev in ACTIVE else "working"
+        rec["result"] = "settled state without activity change; awaiting activity"
+        rec["note"] = "stale status ignored in post-submit verification"
+        return False
+
+    if astat == "done":
+        rec["status"] = "done"
+        rec["result"] = "done (activity observed)" if rec.get("activity_seen") else "done"
+        rec["note"] = ""
+        return True
+    if astat == "idle":
+        if rec.get("activity_seen"):
+            rec["status"] = "done"
+            rec["result"] = "done (settled after activity)"
+            rec["note"] = ""
+        elif settle_on_idle:
+            rec["status"] = "idle"
+            rec["result"] = "idle at prompt; may be waiting for you"
+            rec["note"] = "no working activity observed since baseline"
+        else:
+            rec["status"] = prev if prev in ACTIVE else "submitted_unverified"
+            rec["result"] = "prompt accepted; awaiting activity"
+            rec["note"] = ""
+        return settle_on_idle or rec["status"] not in ACTIVE
+    if astat == "working":
+        rec["status"] = "working"
+        rec["result"] = "working (activity observed)" if changed else "working"
+        rec["note"] = ""
+    else:  # unknown
+        rec["status"] = prev if prev in ACTIVE else "working"
+        rec["result"] = "unknown agent status"
+        rec["note"] = "agent_status=unknown; confirm manually"
+
+    if rec["status"] in ACTIVE and elapsed >= limit:
+        # Herdr's revision/sequences stay flat during long agent turns, so check the
+        # visible pane before calling a quiet task stalled.
+        screen = pane_screen_fp(rec["pane_id"])
+        if screen is not None and screen != rec.get("last_screen_fp"):
+            rec["last_screen_fp"] = screen
+            rec["last_change_at"] = now
+            rec["result"] = "working (screen activity observed)"
+            rec["note"] = "screen changed; stall timer reset"
+            return False
+        if screen is not None:
+            rec["last_screen_fp"] = screen
+        rec["status"] = "stalled"
+        rec["reason"] = f"No activity for {int(limit)}s"
+        rec["evidence"] = compact(
+            f"agent_status={astat} revision={rev} state_change_seq={sseq} and screen unchanged",
+            200,
+        )
+        rec["result"] = rec["reason"]
+        rec["note"] = "no blind re-send; inspect manually"
+        return True
+    return False
+
+
+def maybe_revive_attention(state, rec, limit):
+    """Re-check a `needs` record: resume it if the prompt was answered.
+
+    A record settles as `needs` when Herdr sees a blocked agent (approval or
+    question prompt). Records are otherwise frozen, but the human may answer
+    the prompt and the agent keeps going. This re-checks the live agent once:
+    when its status/revision/state_change_seq moved on since the prompt (or it
+    is no longer blocked), the record is re-armed and tracked again so the
+    rest of the turn, its review and the verdict are not lost. A still-blocked
+    agent on the same prompt is left settled untouched. Returns True when the
+    record became active again.
+    """
+    if rec.get("status") != "needs":
+        return False
+    # A parent waiting on its reviewer is revived by the reviewer child below.
+    if rec.get("review_id") and rec.get("review_status") == "attention":
+        return False
+    pane = rec.get("pane_id")
+    if not pane:
+        return False
+    agent, _code, _msg = agent_get(pane)
+    if agent is None:
+        return False
+    astat = agent.get("agent_status") or "unknown"
+    fp = json.dumps([astat, agent.get("revision"), agent.get("state_change_seq")],
+                    sort_keys=True)
+    old_fp = rec.get("last_observed_fp")
+    if astat == "blocked" and (old_fp is None or fp == old_fp):
+        return False  # still sitting on the same prompt; nothing to resume
+
+    rec["status"] = "working"
+    rec["reason"] = ""
+    rec["evidence"] = ""
+    rec["note"] = "resumed after prompt was answered"
+    rec["result"] = "resumed after attention prompt"
+    rec["last_change_at"] = utcnow()
+    rec["last_observed_fp"] = None
+    record_from_agent(rec, agent, stall_s=limit)
+
+    # A revived reviewer child puts its attention-stalled parent back into
+    # reviewing so the verdict can still propagate when the child settles.
+    if rec.get("kind") == "review":
+        parent = next((r for r in state.get("records", [])
+                       if r.get("id") == rec.get("parent_id")), None)
+        if (parent is not None and parent.get("status") == "needs"
+                and parent.get("review_id") == rec.get("id")
+                and parent.get("review_status") == "attention"):
+            rpane = parent.get("review_pane") or rec.get("pane_id")
+            parent["status"] = "reviewing"
+            parent["review_status"] = "working"
+            parent["reason"] = ""
+            parent["evidence"] = ""
+            parent["note"] = ""
+            parent["review_settled_at"] = None
+            parent["result"] = f"reviewing via {rpane}"
+    return not is_settled(rec) or rec.get("status") == "done"
+
+
+# ---------------------------------------------------------------------------
+# Records, submission, and reviewer state machine
+# ---------------------------------------------------------------------------
+
+def make_record(pane, prompt, kind="worker", parent_id=None,
+                review_pane=None, review_prompt=None):
+    now = utcnow()
+    return {
+        "id": new_id(),
+        "kind": kind,
+        "parent_id": parent_id,
+        "pane_id": pane,
+        "workspace": None,
+        "label": None,
+        "prompt": prompt,
+        "effective_prompt": prompt,
+        "cwd": None,
+        "worktree_repo": None,
+        "worktree_path": None,
+        "worktree_branch": None,
+        "worktree_base": None,
+        "worktree_base_commit": None,
+        "worktree_repo_initialized": False,
+        "spawned": False,
+        "spawn_kind": None,
+        "spawn_label": None,
+        "spawned_workspace_id": None,
+        "spawned_pane_id": None,
+        "spawned_tab_id": None,
+        "spawned_agent_name": None,
+        "spawned_at": None,
+        "workspace_closed": None,
+        "spawned_workspace_closed_at": None,
+        "codex_trust_added": False,
+        "codex_trust_note": None,
+        "submitted_at": now,
+        "baseline_agent_status": None,
+        "baseline_revision": None,
+        "baseline_state_change_seq": None,
+        "baseline_completion_seq": None,
+        "status": "submitted_unverified",
+        "activity_seen": False,
+        "last_seen_at": None,
+        "last_seen_agent_status": None,
+        "last_seen_revision": None,
+        "last_seen_state_change_seq": None,
+        "last_seen_completion_seq": None,
+        "last_change_at": now,
+        "last_observed_fp": None,
+        "last_screen_fp": None,
+        "reason": "",
+        "evidence": "",
+        "result": "",
+        "note": "",
+        "review_pane": review_pane,
+        "review_prompt": review_prompt,
+        "review_id": None,
+        "review_status": "pending" if review_pane else "none",
+        "review_verdict": None,
+        "review_evidence": "",
+        "review_started_at": None,
+        "review_settled_at": None,
+    }
+
+
+def populate_and_verify(rec, stall_s):
+    """Baseline get, prompt without --wait, and ~5s activity verification."""
+    pane = rec["pane_id"]
+    prompt = rec.get("effective_prompt", rec["prompt"])
+    baseline, code, msg = agent_get(pane)
+    if baseline is not None:
+        rec["workspace"] = baseline.get("workspace_id")
+        rec["label"] = baseline.get("terminal_title_stripped") or baseline.get("agent")
+        rec["baseline_agent_status"] = baseline.get("agent_status")
+        rec["baseline_revision"] = baseline.get("revision")
+        rec["baseline_state_change_seq"] = baseline.get("state_change_seq")
+        rec["baseline_completion_seq"] = baseline.get("completion_seq")
+        rec["last_seen_at"] = utcnow()
+        rec["last_seen_agent_status"] = rec["baseline_agent_status"]
+        rec["last_seen_revision"] = rec["baseline_revision"]
+        rec["last_seen_state_change_seq"] = rec["baseline_state_change_seq"]
+        rec["last_seen_completion_seq"] = rec["baseline_completion_seq"]
+    else:
+        rec["note"] = f"baseline get failed: {code}: {msg}"
+
+    rec["last_screen_fp"] = pane_screen_fp(pane)
+
+    ok, _payload, pcode, pmsg = herdr_call(["agent", "prompt", pane, prompt], timeout=15.0)
+    if not ok:
+        rec["status"] = "error"
+        rec["reason"] = "Prompt failed"
+        rec["evidence"] = compact(f"herdr agent prompt: {pcode}: {pmsg}", 200)
+        rec["result"] = f"prompt failed: {pcode}"
+        rec["note"] = pmsg or rec["note"]
+        return rec
+
+    rec["result"] = "prompt accepted (no --wait)"
+    deadline = time.monotonic() + SUBMIT_VERIFY_SEC
+    while True:
+        agent, gcode, gmsg = agent_get(pane)
+        if agent is not None:
+            record_from_agent(
+                rec, agent, settle_on_idle=False, stall_s=stall_s,
+                require_activity_to_settle=True,
+            )
+            if is_settled(rec) or rec["status"] == "working":
+                if not rec["result"].startswith("prompt accepted; "):
+                    rec["result"] = "prompt accepted; " + rec["result"]
+                break
+        elif gcode == "agent_not_found":
+            record_from_agent(rec, None, error=(gcode, gmsg), stall_s=stall_s)
+            break
+        else:
+            rec["note"] = f"verify get failed: {gcode}: {gmsg}"
+        if time.monotonic() >= deadline:
+            if not is_settled(rec):
+                rec["status"] = "submitted_unverified"
+                rec["result"] = "prompt accepted; no working/state change within 5s"
+            break
+        time.sleep(SUBMIT_POLL_SEC)
+    return rec
+
+
+def mark_submission_error(rec, reason, evidence):
+    rec["status"] = "error"
+    rec["reason"] = compact(reason, 40)
+    rec["evidence"] = compact(evidence, 200)
+    rec["result"] = compact(f"error: {reason}: {evidence}", 200)
+    rec["note"] = compact(evidence, 300)
+    return rec
+
+
+def submit_one(job, stall_s):
+    if job.get("render_error"):
+        rec = make_record(
+            job.get("pane"),
+            job.get("prompt"),
+            review_pane=job.get("review_pane"),
+            review_prompt=job.get("review_prompt"),
+        )
+        return mark_submission_error(
+            rec, "Template unresolved", "missing: " + ", ".join(job["render_error"]))
+
+    spawn = bool(job.get("spawn"))
+    spawn_kind = job.get("spawn_kind")
+    spawn_label = job.get("spawn_label")
+    templated = bool(job.get("templated"))
+    rec = make_record(
+        job["pane"],
+        job["prompt"],
+        review_pane=job.get("review_pane"),
+        review_prompt=job.get("review_prompt"),
+    )
+
+    if spawn:
+        if job.get("pane"):
+            return mark_submission_error(
+                rec, "Spawn pane ambiguous",
+                "--pane cannot be combined with --spawn; the spawned workspace root pane "
+                "is the target. Omit --pane and use per-job \"spawn\" in --file.")
+        if not isinstance(spawn_kind, str) or not spawn_kind.strip():
+            return mark_submission_error(
+                rec, "Spawn kind required",
+                "--spawn requires a non-empty --spawn-kind (or JSON spawn_kind / "
+                "\"spawn\": \"<kind>\")")
+        spawn_kind = spawn_kind.strip()
+        rec["spawn_kind"] = spawn_kind
+
+    # spawn_label is rendered late (builtins like {{id}}), before the workspace
+    # is created, so an unresolved label never leaks a spawned resource.
+    if templated and spawn_label is not None and job.get("render_spawn_label"):
+        spawn_label, missing = render_template(
+            spawn_label, template_context(job.get("var_map"), rec))
+        if missing:
+            return mark_submission_error(
+                rec, "Template unresolved", "missing: " + ", ".join(missing))
+
+    try:
+        cwd = validate_cwd(job.get("cwd"))
+    except ValueError as exc:
+        return mark_submission_error(rec, "Invalid cwd", str(exc))
+    rec["cwd"] = cwd
+
+    worktree_value = job.get("worktree")
+    if spawn and worktree_value is None:
+        return mark_submission_error(
+            rec, "Spawn requires worktree",
+            "--spawn requires --worktree (spawn creates a fresh workspace rooted at "
+            "the worktree path)")
+    if worktree_value is not None:
+        try:
+            repo, bootstrap_note = prepare_worktree_repo(worktree_value)
+        except ValueError as exc:
+            return mark_submission_error(rec, "Invalid worktree repo", str(exc))
+        rec["worktree_repo"] = repo
+        if bootstrap_note:
+            rec["worktree_repo_initialized"] = True
+
+        base = job.get("worktree_base")
+        if base is None:
+            base = DEFAULT_WORKTREE_BASE
+        if not isinstance(base, str) or not base:
+            return mark_submission_error(
+                rec, "Invalid worktree base", "worktree_base must be a non-empty git ref"
+            )
+        rec["worktree_base"] = base
+        try:
+            path, branch, base_commit = create_worktree(repo, rec["id"], base)
+        except ValueError as exc:
+            return mark_submission_error(rec, "Worktree creation failed", str(exc))
+        rec["worktree_path"] = path
+        rec["worktree_branch"] = branch
+        rec["worktree_base_commit"] = base_commit
+        if spawn:
+            ok, reason, evidence = spawn_fanout_workspace(rec, path, spawn_kind, spawn_label)
+            if not ok:
+                return mark_submission_error(rec, reason, evidence)
+
+    # Render prompt / review_prompt late, now that id, worktree and any spawned
+    # pane exist. An unresolved prompt var records an error and never prompts;
+    # the worktree is kept (a spawned workspace is closed best-effort).
+    if templated:
+        ctx = template_context(job.get("var_map"), rec)
+        for field in ("prompt", "review_prompt"):
+            raw = job.get(field)
+            if raw is None or not job.get("render_" + field):
+                continue
+            rendered, missing = render_template(raw, ctx)
+            if missing:
+                rec = mark_submission_error(
+                    rec, "Template unresolved", "missing: " + ", ".join(missing))
+                if (spawn and rec.get("spawned_workspace_id")
+                        and not rec.get("workspace_closed")):
+                    closed, note = close_spawned_workspace(rec["spawned_workspace_id"])
+                    rec["workspace_closed"] = closed
+                    if closed:
+                        rec["spawned_workspace_closed_at"] = utcnow()
+                    rec["note"] = compact(
+                        f"{rec.get('note', '')} spawn cleanup: {note}".strip(), 300)
+                return rec
+            rec[field] = rendered
+
+    # Compose the effective prompt from the final (rendered) prompt text.
+    if worktree_value is not None:
+        if spawn:
+            rec["effective_prompt"] = spawned_worktree_prompt(
+                rec["prompt"], rec["worktree_path"], rec["worktree_branch"])
+        else:
+            rec["effective_prompt"] = worktree_prompt(
+                rec["prompt"], rec["worktree_path"], rec["worktree_branch"],
+                rec["worktree_repo"])
+    elif cwd:
+        rec["effective_prompt"] = f"Work in {cwd}\n\n{rec['prompt']}"
+    else:
+        rec["effective_prompt"] = rec["prompt"]
+
+    rec = populate_and_verify(rec, stall_s)
+    if (spawn and rec.get("spawned_workspace_id") and not rec.get("workspace_closed")
+            and rec.get("status") == "error"):
+        closed, note = close_spawned_workspace(rec["spawned_workspace_id"])
+        rec["workspace_closed"] = closed
+        if closed:
+            rec["spawned_workspace_closed_at"] = utcnow()
+        rec["note"] = compact(f"{rec.get('note', '')} spawn cleanup: {note}".strip(), 300)
+    return rec
+
+
+def start_review(parent, stall_s):
+    """Submit exactly one review child for a cleanly done worker."""
+    review_pane = parent.get("review_pane")
+    if (not review_pane or parent.get("review_id")
+            or parent.get("status") != "done"
+            or parent.get("kind", "worker") != "worker"
+            or parent.get("review_status") not in ("none", "pending")):
+        return None, False
+    if review_pane in (parent.get("pane_id"), parent.get("spawned_pane_id")):
+        # Never prompt the worker's own pane with the review: a stale
+        # review_pane can collide with a pane id a later spawned workspace got.
+        # Keep the worker's `done` status so the finished work stays visible;
+        # only the review is marked as not started.
+        parent["review_status"] = "error"
+        parent["review_settled_at"] = utcnow()
+        parent["review_evidence"] = compact(
+            f"review_pane {review_pane} equals worker pane; review not sent", 200)
+        parent["result"] = "done (review not started: reviewer pane is the worker pane)"
+        parent["note"] = "pick a different --review-pane"
+        return None, True
+    configured_prompt = parent.get("review_prompt")
+    if configured_prompt:
+        prompt = custom_review_prompt(configured_prompt, parent)
+    else:
+        prompt = default_review_prompt(parent.get("prompt", ""), parent)
+    child = make_record(review_pane, prompt, kind="review", parent_id=parent["id"])
+    target_cwd = parent.get("worktree_path") or parent.get("cwd")
+    if target_cwd:
+        child["cwd"] = target_cwd
+    if parent.get("worktree_path"):
+        for key in ("worktree_repo", "worktree_path", "worktree_branch",
+                    "worktree_base", "worktree_base_commit"):
+            child[key] = parent.get(key)
+    populate_and_verify(child, stall_s)
+    if child["status"] == "error":
+        status = "needs" if child.get("result", "").startswith("prompt failed: agent_blocked") else "error"
+        parent["status"] = status
+        parent["reason"] = "Reviewer prompt failed"
+        parent["evidence"] = compact(child.get("evidence") or child.get("note", ""), 200)
+        parent["review_status"] = "attention"
+        parent["review_settled_at"] = utcnow()
+        parent["result"] = f"{status}: Reviewer prompt failed; NOT answered"
+        parent["note"] = "no blind re-send"
+        return None, True
+    parent["status"] = "reviewing"
+    parent["review_status"] = "working"
+    parent["review_id"] = child["id"]
+    parent["review_started_at"] = utcnow()
+    parent["review_settled_at"] = None
+    parent["reason"] = ""
+    parent["evidence"] = ""
+    parent["result"] = f"reviewing via {review_pane}"
+    parent["note"] = ""
+    return child, True
+
+
+def propagate_review(parent, child):
+    """Propagate a settled review child to its reviewing parent once."""
+    if parent.get("status") != "reviewing" or parent.get("review_id") != child["id"]:
+        return
+    if not is_settled(child):
+        return
+    parent["review_settled_at"] = utcnow()
+    cstatus = effective_status(child)
+    pane = parent.get("review_pane") or child["pane_id"]
+
+    if cstatus in CLEAN_DONE:
+        verdict, reason, evidence = read_review_verdict(pane)
+        parent["review_evidence"] = evidence
+        if verdict == "PASS":
+            parent["status"] = "accepted"
+            parent["review_status"] = "passed"
+            parent["review_verdict"] = "PASS"
+            parent["reason"] = ""
+            parent["evidence"] = ""
+            parent["result"] = f"accepted (review passed by {pane})"
+            parent["note"] = ""
+        else:
+            parent["status"] = "needs"
+            parent["reason"] = "Review failed"
+            parent["review_status"] = "evidence" if verdict == "MISSING" else "failed"
+            parent["review_verdict"] = "FAIL"
+            parent["evidence"] = evidence
+            parent["result"] = "needs: Review failed; NOT answered"
+            parent["note"] = ("no REVIEW verdict in reviewer output" if verdict == "MISSING"
+                              else f"reviewer reason: {reason}" if reason else "reviewer returned FAIL")
+        return
+
+    # Reviewer child settled with attention/failure/timeout: mirror to parent.
+    child_reason = child.get("reason") or compact(child.get("result", ""), 30)
+    summary = compact(f"{child_reason}: {child.get('note', '')}", 200)
+    parent["status"] = cstatus if cstatus in ("needs", "error", "stopped", "stalled", "timeout") else "error"
+    parent["reason"] = compact(f"Reviewer: {child_reason}", 40)
+    parent["evidence"] = summary
+    parent["review_status"] = "attention"
+    parent["result"] = (f"{parent['status']}: {parent['reason']}; NOT answered"
+                        if parent["status"] == "needs" else f"{parent['status']}: {parent['reason']}")
+    parent["note"] = "reviewer attention; not answered"
+
+
+def advance_reviews(state, stall_s):
+    """Start reviews for cleanly done workers and propagate settled children."""
+    records = state.setdefault("records", [])
+    for rec in list(records):
+        if (rec.get("kind", "worker") == "worker" and rec.get("status") == "done"
+                and rec.get("review_pane") and not rec.get("review_id")
+                and rec.get("review_status") in ("none", "pending")):
+            child, _changed = start_review(rec, stall_s)
+            if child is not None:
+                records.append(child)
+    by_id = {r["id"]: r for r in records}
+    for parent in list(records):
+        if parent.get("status") == "reviewing" and parent.get("review_id"):
+            child = by_id.get(parent["review_id"])
+            if child is not None and is_settled(child):
+                propagate_review(parent, child)
+
+
+class PairAction(argparse.Action):
+    """Record --pane/--prompt events in command-line order."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        events = getattr(namespace, "_pairs", None)
+        if events is None:
+            events = []
+            setattr(namespace, "_pairs", events)
+        events.append((self.dest, values))
+
+
+_MISSING = object()
+
+
+def _render_field(raw, var_map):
+    """Render one JSON job string field; returns (value, missing_list)."""
+    if not isinstance(raw, str):
+        return raw, []
+    return render_template(raw, var_map)
+
+
+def job_from_json_item(item, file_path, file_vars, cli_vars,
+                       default_review_pane, default_review_prompt,
+                       default_cwd, default_worktree, default_worktree_base,
+                       default_spawn, default_spawn_kind, default_spawn_label):
+    """Build one templated job from a JSON object.
+
+    Config fields (pane, review_pane, cwd, worktree, worktree_base, spawn kind)
+    are rendered now with user vars (file top-level < CLI --var < job vars).
+    prompt / review_prompt / spawn_label keep their raw template so submit_one
+    can render them late with builtins. An unresolved config placeholder sets
+    job["render_error"] (an error record, no resources) instead of aborting the
+    whole submit.
+    """
+    if not isinstance(item, dict):
+        raise ValueError(f"{file_path}: expected objects with pane and prompt")
+
+    job_vars = validate_var_object(item.get("vars"), file_path)
+    var_map = {}
+    var_map.update(file_vars)
+    var_map.update(cli_vars)
+    var_map.update(job_vars)
+
+    missing = []
+
+    raw_pane = item.get("pane", item.get("target", _MISSING))
+    pane = None
+    if raw_pane is not _MISSING:
+        pane, m = _render_field(raw_pane, var_map)
+        missing.extend(m)
+
+    raw_rpane = item.get("review_pane", _MISSING)
+    if raw_rpane is _MISSING:
+        rpane = default_review_pane
+    else:
+        rpane, m = _render_field(raw_rpane, var_map)
+        missing.extend(m)
+
+    raw_cwd = item.get("cwd", _MISSING)
+    if raw_cwd is _MISSING:
+        cwd = default_cwd
+    else:
+        cwd, m = _render_field(raw_cwd, var_map)
+        missing.extend(m)
+
+    raw_wt = item.get("worktree", _MISSING)
+    if raw_wt is _MISSING:
+        worktree = default_worktree
+    else:
+        worktree, m = _render_field(raw_wt, var_map)
+        missing.extend(m)
+
+    raw_base = item.get("worktree_base", _MISSING)
+    if raw_base is _MISSING:
+        worktree_base = default_worktree_base
+    else:
+        worktree_base, m = _render_field(raw_base, var_map)
+        missing.extend(m)
+
+    # spawn: true/false or a kind string; spawn_kind is itself a config field.
+    raw_kind = item.get("spawn_kind", _MISSING)
+    kind_provided = raw_kind is not _MISSING
+    item_kind = default_spawn_kind
+    if kind_provided:
+        item_kind, m = _render_field(raw_kind, var_map)
+        missing.extend(m)
+
+    raw_spawn = item.get("spawn", _MISSING)
+    if raw_spawn is _MISSING:
+        spawn = bool(default_spawn)
+        spawn_kind = item_kind
+    elif isinstance(raw_spawn, bool):
+        spawn = raw_spawn
+        spawn_kind = item_kind
+    elif isinstance(raw_spawn, str):
+        rendered_spawn, m = render_template(raw_spawn, var_map)
+        missing.extend(m)
+        spawn = True
+        spawn_kind = (item_kind if kind_provided else None) or rendered_spawn
+    else:
+        raise ValueError(f"{file_path}: job 'spawn' must be true/false or a kind string")
+
+    # Late fields keep their raw template for rendering with builtins.
+    raw_prompt = item.get("prompt", item.get("text", _MISSING))
+    if raw_prompt is _MISSING:
+        raw_prompt = None
+    prompt = validate_prompt(raw_prompt)
+
+    raw_rprompt = item.get("review_prompt", _MISSING)
+    if raw_rprompt is _MISSING:
+        review_prompt = default_review_prompt
+    elif raw_rprompt is None:
+        review_prompt = None
+    else:
+        review_prompt = validate_prompt(raw_rprompt)
+
+    raw_label = item.get("spawn_label", _MISSING)
+    spawn_label = default_spawn_label if raw_label is _MISSING else raw_label
+
+    # Only values that came from the JSON job are template-rendered; a value that
+    # fell back to a CLI flag default stays literal (CLI text is never templated).
+    job = {
+        "pane": pane,
+        "prompt": prompt,
+        "review_pane": rpane,
+        "review_prompt": review_prompt,
+        "cwd": cwd,
+        "worktree": worktree,
+        "worktree_base": worktree_base,
+        "spawn": spawn,
+        "spawn_kind": spawn_kind,
+        "spawn_label": spawn_label,
+        "templated": True,
+        "var_map": var_map,
+        "render_prompt": True,
+        "render_review_prompt": raw_rprompt is not _MISSING and raw_rprompt is not None,
+        "render_spawn_label": raw_label is not _MISSING and raw_label is not None,
+    }
+    if missing:
+        job["render_error"] = sorted(set(missing))
+        return job
+
+    pane = validate_pane(pane) if pane else None
+    rpane = validate_pane(rpane) if rpane else None
+    if pane is None and not spawn:
+        raise ValueError(f"{file_path}: job needs a pane (or set \"spawn\": true)")
+    job["pane"] = pane
+    job["review_pane"] = rpane
+    return job
+
+
+def read_file_jobs(file_path, cli_vars, default_review_pane, default_review_prompt,
+                   default_cwd, default_worktree, default_worktree_base,
+                   default_spawn, default_spawn_kind, default_spawn_label):
+    """Load and build jobs from one --file (array or {"vars", "jobs"} object)."""
+    with open(file_path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+
+    file_vars = {}
+    if isinstance(payload, dict) and "jobs" in payload:
+        file_vars = validate_var_object(payload.get("vars"), file_path)
+        items = payload["jobs"]
+        if not isinstance(items, list):
+            raise UsageError(f"{file_path}: \"jobs\" must be a JSON array")
+    elif isinstance(payload, dict) and "vars" in payload:
+        raise UsageError(f"{file_path}: \"vars\" requires a \"jobs\" array")
+    elif isinstance(payload, dict) and isinstance(payload.get("items"), list):
+        items = payload["items"]
+    elif isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        # Legacy {pane: prompt} mapping (untemplated, no vars).
+        jobs = []
+        for pane, prompt in payload.items():
+            jobs.append({"pane": validate_pane(pane), "prompt": validate_prompt(prompt),
+                         "review_pane": default_review_pane,
+                         "review_prompt": default_review_prompt,
+                         "cwd": default_cwd,
+                         "worktree": default_worktree,
+                         "worktree_base": default_worktree_base,
+                         "spawn": bool(default_spawn),
+                         "spawn_kind": default_spawn_kind,
+                         "spawn_label": default_spawn_label})
+        return jobs
+    else:
+        raise UsageError(
+            f"{file_path}: expected a JSON array of {{pane, prompt}} objects "
+            "or a {{\"vars\": ..., \"jobs\": [...]}} object")
+
+    return [job_from_json_item(
+        item, file_path, file_vars, cli_vars, default_review_pane, default_review_prompt,
+        default_cwd, default_worktree, default_worktree_base,
+        default_spawn, default_spawn_kind, default_spawn_label) for item in items]
+
+
+def collect_pair_jobs(events, files, default_review_pane=None, default_review_prompt=None,
+                      default_cwd=None, default_worktree=None,
+                      default_worktree_base=None, default_spawn=False,
+                      default_spawn_kind=None, default_spawn_label=None, cli_vars=None):
+    jobs = []
+    if events:
+        if default_spawn:
+            for dest, _value in events:
+                if dest != "prompt":
+                    raise ValueError(
+                        "--pane cannot be combined with --spawn; the spawned workspace "
+                        "root pane is the target. Provide only --prompt TEXT (repeatable) "
+                        "in spawn mode, or use per-job \"spawn\" in --file.")
+            for _dest, text in events:
+                jobs.append({"pane": None, "prompt": validate_prompt(text),
+                             "review_pane": default_review_pane,
+                             "review_prompt": default_review_prompt,
+                             "cwd": default_cwd,
+                             "worktree": default_worktree,
+                             "worktree_base": default_worktree_base,
+                             "spawn": True,
+                             "spawn_kind": default_spawn_kind,
+                             "spawn_label": default_spawn_label})
+        else:
+            if len(events) % 2 != 0:
+                raise ValueError("each --pane must be paired with exactly one --prompt")
+            for idx in range(0, len(events), 2):
+                (k1, v1), (k2, v2) = events[idx], events[idx + 1]
+                if {k1, k2} != {"pane", "prompt"}:
+                    raise ValueError("--pane and --prompt must alternate (--pane P --prompt TEXT)")
+                pane = v1 if k1 == "pane" else v2
+                prompt = v2 if k1 == "pane" else v1
+                jobs.append({"pane": validate_pane(pane), "prompt": validate_prompt(prompt),
+                             "review_pane": default_review_pane,
+                             "review_prompt": default_review_prompt,
+                             "cwd": default_cwd,
+                             "worktree": default_worktree,
+                             "worktree_base": default_worktree_base,
+                             "spawn": False, "spawn_kind": None, "spawn_label": None})
+
+    for file_path in files:
+        jobs.extend(read_file_jobs(
+            file_path, cli_vars or {}, default_review_pane, default_review_prompt,
+            default_cwd, default_worktree, default_worktree_base,
+            default_spawn, default_spawn_kind, default_spawn_label))
+    return jobs
+
+
+def cmd_submit(args):
+    try:
+        if args.spawn and not (args.spawn_kind and args.spawn_kind.strip()):
+            raise ValueError("--spawn requires a non-empty --spawn-kind")
+        cli_vars = parse_cli_vars(args.var)
+        default_rpane = validate_pane(args.review_pane) if args.review_pane else None
+        default_rprompt = (validate_prompt(args.review_prompt)
+                           if args.review_prompt is not None else None)
+        jobs = collect_pair_jobs(getattr(args, "_pairs", None) or [], args.file or [],
+                                 default_rpane, default_rprompt,
+                                 args.cwd, args.worktree, args.worktree_base,
+                                 args.spawn, args.spawn_kind, args.spawn_label,
+                                 cli_vars)
+    except UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ATTENTION
+    if not jobs:
+        print("error: submit requires at least one --pane/--prompt pair or --file",
+              file=sys.stderr)
+        return EXIT_ATTENTION
+    for job in jobs:
+        if job.get("render_error"):
+            continue
+        if job["review_pane"] and job["review_pane"] == job["pane"]:
+            print(f"error: review pane {job['pane']} must differ from worker pane",
+                  file=sys.stderr)
+            return EXIT_ATTENTION
+
+    limit = stall_seconds(args.stall_seconds)
+    # Append-only guard: refuse duplicate active worker or reviewer panes unless --force.
+    with state_lock(state_path()):
+        state = load_state_unlocked(state_path())
+        active_by_pane = {r["pane_id"]: r["id"] for r in state["records"]
+                          if not is_settled(r)}
+        batch = set()
+        for job in jobs:
+            if job.get("render_error"):
+                continue
+            for role, pane in (("worker", job["pane"]), ("reviewer", job["review_pane"])):
+                if not pane:
+                    continue
+                if not args.force and pane in active_by_pane:
+                    print(f"error: {role} pane {pane} already has active record "
+                          f"{active_by_pane[pane]}; use --force to allow another job on this pane",
+                          file=sys.stderr)
+                    return EXIT_ATTENTION
+                if not args.force and pane in batch:
+                    print(f"error: duplicate {role} pane {pane} in this submit; "
+                          "use --force to override", file=sys.stderr)
+                    return EXIT_ATTENTION
+                batch.add(pane)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(jobs), 16)) as pool:
+        futures = [pool.submit(submit_one, j, limit) for j in jobs]
+        records = [f.result() for f in futures]
+
+    with state_lock(state_path()):
+        state = load_state_unlocked(state_path())
+        state.setdefault("records", []).extend(records)
+        advance_reviews(state, limit)
+        save_state_unlocked(state_path(), state)
+
+    for rec in records:
+        pane = rec["pane_id"] or "-"
+        print(f"{rec['id']}  {pane:<10} {rec['status']:<20} {rec['result']}")
+        if rec.get("result", "").startswith("error: "):
+            print(f"error: {rec['id']} ({pane}): "
+                  f"{rec.get('reason')}: {rec.get('evidence')}", file=sys.stderr)
+    return EXIT_ATTENTION if any(r["status"] == "error" for r in records) else EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Status / list / clean
+# ---------------------------------------------------------------------------
+
+def format_table(records):
+    cols = [
+        ("ID", "id", 11),
+        ("PANE", "pane_id", 10),
+        ("KIND", "kind", 8),
+        ("WORKSPACE", "workspace", 10),
+        ("DIR", "__target_dir__", 26),
+        ("LABEL", "label", 20),
+        ("STATUS", "status", 20),
+        ("AGENT", "last_seen_agent_status", 10),
+        ("REV", "last_seen_revision", 5),
+        ("SEQ", "last_seen_state_change_seq", 6),
+        ("REVIEW", "review_status", 10),
+        ("REASON", "reason", 24),
+        ("RESULT", "result", 38),
+    ]
+    header = "  ".join(title.ljust(width) for title, _, width in cols)
+    lines = [header, "-" * len(header)]
+    for rec in records:
+        cells = []
+        for _, key, width in cols:
+            if key == "__target_dir__":
+                val = rec.get("worktree_path") or rec.get("cwd")
+            else:
+                val = rec.get(key)
+            if val is None:
+                val = "-"
+            text = str(val).replace("\n", " ").replace("\t", " ")
+            if len(text) > width:
+                text = text[:width - 1] + "…"
+            cells.append(text.ljust(width))
+        lines.append("  ".join(cells).rstrip())
+    for rec in records:
+        show = (effective_status(rec) == "needs"
+                or rec.get("review_status") in ("failed", "evidence", "attention"))
+        ev = rec.get("evidence") or rec.get("review_evidence")
+        if show and ev:
+            tag = "[NOT answered]" if effective_status(rec) == "needs" else "[review evidence]"
+            lines.append(f"  evidence {rec['id']} ({rec['pane_id']}): {compact(ev, 200)} {tag}")
+    return "\n".join(lines)
+
+
+def review_child_for(state, rec):
+    """Review child linked through review_id regardless of the parent's status."""
+    rid = rec.get("review_id")
+    if not rid:
+        return None
+    return next((r for r in state["records"] if r["id"] == rid), None)
+
+
+def linked_review_child(state, rec):
+    if rec.get("status") != "reviewing" or not rec.get("review_id"):
+        return None
+    return next((r for r in state["records"] if r["id"] == rec["review_id"]), None)
+
+
+def append_unique(target, recs):
+    seen = {r["id"] for r in target}
+    for r in recs:
+        if r["id"] not in seen:
+            target.append(r)
+            seen.add(r["id"])
+
+
+def refresh_records(state, to_refresh, limit):
+    """Call agent get only on ACTIVE non-reviewing records; never on frozen ones."""
+    for rec in to_refresh:
+        if is_settled(rec) or rec.get("status") == "reviewing":
+            continue
+        agent, code, msg = agent_get(rec["pane_id"])
+        if agent is not None:
+            record_from_agent(rec, agent, stall_s=limit)
+        else:
+            record_from_agent(rec, None, error=(code, msg), stall_s=limit)
+
+
+def cmd_status(args):
+    path = state_path()
+    limit = stall_seconds(args.stall_seconds)
+    with state_lock(path):
+        state = load_state_unlocked(path)
+        selected = find_records(state, args.id, args.pane)
+        # Re-check attention-settled records: if the prompt was answered and
+        # the pane moved on, resume tracking instead of leaving them frozen.
+        for rec in list(selected):
+            maybe_revive_attention(state, rec, limit)
+            child = review_child_for(state, rec)
+            if child is not None:
+                maybe_revive_attention(state, child, limit)
+        to_refresh = [r for r in selected if not is_settled(r) and r.get("status") != "reviewing"]
+        for rec in list(selected):
+            child = linked_review_child(state, rec)
+            if child is not None:
+                to_refresh.append(child)
+        refresh_records(state, to_refresh, limit)
+        advance_reviews(state, limit)
+        display = list(selected)
+        append_unique(display, [c for r in selected
+                                for c in (linked_review_child(state, r),) if c])
+        save_state_unlocked(path, state)
+    if args.json:
+        print(json.dumps(display, indent=2, ensure_ascii=False))
+    else:
+        print(format_table(display) if display else "no matching records")
+        for rec in display:
+            if effective_status(rec) == "needs":
+                print(f"NEEDS {rec['id']} ({rec['pane_id']}): {rec.get('reason', '')} | "
+                      f"{compact(rec.get('evidence') or rec.get('review_evidence', ''), 200)}; "
+                      "NOT answered", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_list(args):
+    records = load_state().get("records", [])
+    if args.json:
+        print(json.dumps(records, indent=2, ensure_ascii=False))
+    else:
+        print(format_table(records) if records else "no records")
+    return EXIT_OK
+
+
+def cmd_clean(args):
+    path = state_path()
+    cutoff = (None if args.all else
+              dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=args.hours))
+    kept, removed = [], []
+    with state_lock(path):
+        state = load_state_unlocked(path)
+        for rec in state.get("records", []):
+            if not is_settled(rec):
+                kept.append(rec)
+                continue
+            ts = parse_iso(rec.get("last_seen_at") or rec.get("submitted_at"))
+            if args.all or (ts is not None and ts <= cutoff) or ts is None:
+                removed.append(rec)
+            else:
+                kept.append(rec)
+        state["records"] = kept
+        save_state_unlocked(path, state)
+    if args.json:
+        print(json.dumps({"removed": len(removed), "kept": len(kept),
+                          "removed_ids": [r["id"] for r in removed]}, indent=2))
+    else:
+        print(f"removed {len(removed)}, kept {len(kept)}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Worktree management -- explicit list/remove/merge, never automatic
+# ---------------------------------------------------------------------------
+
+def bool_cell(value):
+    if value is True:
+        return "yes"
+    if value is False:
+        return "no"
+    return "-"
+
+
+def repo_head_branch(repo):
+    """Repo's current branch name (short SHA when detached); None if unreadable."""
+    code, out, _err = git_run(["rev-parse", "--abbrev-ref", "HEAD"], repo)
+    if code != 0 or not out.strip():
+        return None
+    name = out.strip()
+    if name == "HEAD":
+        code2, out2, _ = git_run(["rev-parse", "--short", "HEAD"], repo)
+        return out2.strip() or "HEAD"
+    return name
+
+
+def worktree_is_dirty(path):
+    """Return (dirty, detail); dirty is True/False/None (None = could not inspect)."""
+    code, out, err = git_run(["status", "--porcelain"], path)
+    if code != 0:
+        return None, compact(err.strip() or f"git exited {code}", 160)
+    return bool(out.strip()), ""
+
+
+def branch_merged(repo, branch, target):
+    """True/False/None: is `branch` an ancestor of `target` (merge-base --is-ancestor)."""
+    if not repo or not branch or not target:
+        return None
+    code, _out, _err = git_run(["merge-base", "--is-ancestor", branch, target], repo)
+    if code == 0:
+        return True
+    if code == 1:
+        return False
+    return None
+
+
+def inspect_worktree_record(rec):
+    """Read-only git inspection of a record's worktree. Never mutates the record."""
+    repo = rec.get("worktree_repo")
+    path = rec.get("worktree_path")
+    branch = rec.get("worktree_branch")
+    info = {
+        "id": rec.get("id"),
+        "effective_status": effective_status(rec),
+        "repo": repo,
+        "path": path,
+        "branch": branch,
+        "spawned": bool(rec.get("spawned")),
+        "spawned_workspace_id": rec.get("spawned_workspace_id"),
+        "spawn_kind": rec.get("spawn_kind"),
+        "spawned_pane_id": rec.get("spawned_pane_id"),
+        "spawned_agent_name": rec.get("spawned_agent_name"),
+        "workspace_closed": rec.get("workspace_closed"),
+        "present": False,
+        "dirty": None,
+        "merged": None,
+        "merge_target": None,
+        "merged_into": "unknown",
+        "inspect_reason": "",
+    }
+    if not repo or not path:
+        info["inspect_reason"] = "record has no worktree repo/path"
+        return info
+    repo_ok = os.path.isdir(repo)
+    info["present"] = os.path.isdir(path)
+    target = repo_head_branch(repo) if repo_ok else None
+    info["merge_target"] = target
+    if info["present"]:
+        dirty, detail = worktree_is_dirty(path)
+        info["dirty"] = dirty
+        if dirty is None and detail:
+            info["inspect_reason"] = f"status failed: {detail}"
+    info["merged"] = branch_merged(repo if repo_ok else None, branch, target)
+    if info["merged"] is True:
+        info["merged_into"] = target or "unknown"
+    elif info["merged"] is False:
+        info["merged_into"] = f"no ({target})" if target else "no"
+    else:
+        info["merged_into"] = "unknown"
+    return info
+
+
+def format_worktree_table(rows):
+    cols = [
+        ("ID", "id", 11),
+        ("STATUS", "effective_status", 12),
+        ("REPO", "repo", 30),
+        ("PATH", "path", 36),
+        ("BRANCH", "branch", 26),
+        ("SPAWNED", "spawned_workspace_id", 10),
+        ("PRESENT", "present", 7),
+        ("DIRTY", "dirty", 6),
+        ("MERGED_INTO", "merged_into", 18),
+    ]
+    header = "  ".join(title.ljust(width) for title, _, width in cols)
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        cells = []
+        for _title, key, width in cols:
+            val = row.get(key)
+            if key in ("present", "dirty"):
+                text = bool_cell(val)
+            elif val is None:
+                text = "-"
+            else:
+                text = str(val).replace("\n", " ").replace("\t", " ")
+            if len(text) > width:
+                text = text[:width - 1] + "…"
+            cells.append(text.ljust(width))
+        lines.append("  ".join(cells).rstrip())
+    return "\n".join(lines)
+
+
+def cmd_worktree_list(args):
+    """List records that have a worktree_path, with read-only git inspection."""
+    records = load_state().get("records", [])
+    if args.id:
+        found = [r for r in records if r.get("id") == args.id]
+        if not found:
+            print(f"error: record {args.id} not found", file=sys.stderr)
+            return EXIT_ATTENTION
+        records = found
+    with_wt = [r for r in records if r.get("worktree_path")]
+    if args.id and not with_wt:
+        print(f"record {args.id} has no worktree", file=sys.stderr)
+        return EXIT_OK
+    if args.json:
+        out = []
+        for rec in with_wt:
+            merged = dict(rec)
+            merged.update(inspect_worktree_record(rec))
+            out.append(merged)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+    else:
+        rows = [inspect_worktree_record(r) for r in with_wt]
+        print(format_worktree_table(rows) if rows else "no worktree records")
+    return EXIT_OK
+
+
+def delete_branch_if_requested(repo, branch, args, rec):
+    """Delete the worktree branch for --delete-branch. Returns deleted/absent/error/skipped."""
+    if not args.delete_branch:
+        return "skipped"
+    if not branch:
+        print("note: --delete-branch requested but record has no branch", file=sys.stderr)
+        rec["worktree_branch_deleted"] = False
+        return "absent"
+    if not git_branch_exists(repo, branch):
+        print(f"note: branch {branch} already absent", file=sys.stderr)
+        rec["worktree_branch_deleted"] = False
+        return "absent"
+    flag = "-D" if args.force else "-d"
+    code, out, err = git_run(["branch", flag, branch], repo)
+    if code == 0:
+        rec["worktree_branch_deleted"] = True
+        return "deleted"
+    rec["worktree_branch_deleted"] = False
+    detail = compact(err.strip() or out.strip() or f"git exited {code}", 240)
+    if args.force:
+        print(f"error: git branch -D {branch} failed: {detail}", file=sys.stderr)
+    else:
+        print(f"error: branch {branch} is not fully merged; refusing to delete without "
+              f"--force ({detail}); re-run with --force to use git branch -D", file=sys.stderr)
+    return "error"
+
+
+def cmd_worktree_remove(args):
+    """Explicitly remove a record's worktree. Never deletes the record itself."""
+    spath = state_path()
+    with state_lock(spath):
+        state = load_state_unlocked(spath)
+        found = find_records(state, args.id, None)
+        if not found:
+            print(f"error: record {args.id} not found", file=sys.stderr)
+            return EXIT_ATTENTION
+        rec = found[0]
+        repo = rec.get("worktree_repo")
+        wpath = rec.get("worktree_path")
+        branch = rec.get("worktree_branch")
+        if not wpath:
+            print(f"error: record {args.id} has no worktree; nothing to remove", file=sys.stderr)
+            return EXIT_ATTENTION
+        if not os.path.isabs(wpath):
+            print(f"error: record {args.id} worktree path {wpath!r} is not absolute; refusing",
+                  file=sys.stderr)
+            return EXIT_ATTENTION
+        if not repo or not os.path.isdir(repo):
+            print(f"error: record {args.id} worktree repo {repo!r} is not an accessible "
+                  "directory", file=sys.stderr)
+            return EXIT_ATTENTION
+
+        spawned_ws = rec.get("spawned_workspace_id")
+        if spawned_ws:
+            exists = workspace_exists(spawned_ws)
+            if args.close_workspace:
+                closed, note = close_spawned_workspace(spawned_ws)
+                rec["workspace_closed"] = closed
+                if closed:
+                    rec["spawned_workspace_closed_at"] = utcnow()
+                    print(f"{rec['id']} {note}")
+                else:
+                    print(f"error: --close-workspace could not close spawned workspace "
+                          f"{spawned_ws}: {note}; refusing to remove worktree {wpath}",
+                          file=sys.stderr)
+                    return EXIT_ATTENTION
+            elif exists is True:
+                print(f"error: record {args.id} has a live spawned workspace {spawned_ws}; "
+                      f"refusing to remove worktree {wpath} while its pane is live. Re-run "
+                      f"with --close-workspace, or close it manually "
+                      f"(herdr workspace close {spawned_ws}) first.", file=sys.stderr)
+                return EXIT_ATTENTION
+            elif exists is False and not rec.get("workspace_closed"):
+                # Already gone: safe to proceed.
+                rec["workspace_closed"] = True
+                rec["spawned_workspace_closed_at"] = (
+                    rec.get("spawned_workspace_closed_at") or utcnow())
+            save_state_unlocked(spath, state)
+
+        now = utcnow()
+        rec["worktree_removed_at"] = now
+        rec["worktree_removed_bool"] = True
+        rec["worktree_branch_deleted"] = False
+
+        if not os.path.isdir(wpath):
+            code, _out, err = git_run(["worktree", "prune"], repo)
+            note = f"worktree path {wpath} already missing; ran git worktree prune"
+            if code != 0:
+                note += f" (prune: {compact(err.strip() or f'git exited {code}', 160)})"
+            rec["note"] = compact(note, 300)
+            deleted = delete_branch_if_requested(repo, branch, args, rec)
+            save_state_unlocked(spath, state)
+            print(f"{rec['id']} worktree already gone ({wpath}); pruned")
+            if args.delete_branch and rec.get("worktree_branch_deleted"):
+                print(f"{rec['id']} deleted branch {branch}")
+            return EXIT_ATTENTION if deleted == "error" else EXIT_OK
+
+        if not args.force:
+            dirty, detail = worktree_is_dirty(wpath)
+            if dirty is None:
+                print(f"error: cannot inspect worktree {wpath}: {detail}", file=sys.stderr)
+                return EXIT_ATTENTION
+            if dirty:
+                print(f"error: worktree {wpath} has uncommitted changes; refusing to "
+                      "remove without --force", file=sys.stderr)
+                return EXIT_ATTENTION
+
+        cmd = ["worktree", "remove"]
+        if args.force:
+            cmd.append("--force")
+        cmd.append(wpath)
+        code, out, err = git_run(cmd, repo, timeout=60.0)
+        if code != 0:
+            print(f"error: git worktree remove failed for {wpath}: "
+                  f"{compact(err.strip() or out.strip() or f'git exited {code}', 300)}",
+                  file=sys.stderr)
+            return EXIT_ATTENTION
+
+        rec["note"] = compact(f"worktree {wpath} removed", 300)
+        deleted = delete_branch_if_requested(repo, branch, args, rec)
+        save_state_unlocked(spath, state)
+        print(f"{rec['id']} removed worktree {wpath}")
+        if args.delete_branch:
+            if rec.get("worktree_branch_deleted"):
+                print(f"{rec['id']} deleted branch {branch}")
+            elif deleted == "absent":
+                print(f"{rec['id']} branch {branch} already absent")
+        return EXIT_ATTENTION if deleted == "error" else EXIT_OK
+
+
+def cmd_worktree_merge(args):
+    """Explicitly merge a record's worktree branch into the repo's current branch."""
+    spath = state_path()
+    with state_lock(spath):
+        state = load_state_unlocked(spath)
+        found = find_records(state, args.id, None)
+        if not found:
+            print(f"error: record {args.id} not found", file=sys.stderr)
+            return EXIT_ATTENTION
+        rec = found[0]
+        repo = rec.get("worktree_repo")
+        branch = rec.get("worktree_branch")
+        if not rec.get("worktree_path") or not branch:
+            print(f"error: record {args.id} has no worktree branch; nothing to merge",
+                  file=sys.stderr)
+            return EXIT_ATTENTION
+        if not repo or not os.path.isdir(repo):
+            print(f"error: record {args.id} worktree repo {repo!r} is not an accessible "
+                  "directory", file=sys.stderr)
+            return EXIT_ATTENTION
+        code, out, _err = git_run(["rev-parse", "--is-inside-work-tree"], repo)
+        if code != 0 or out.strip() != "true":
+            print(f"error: {repo!r} is not a git work tree", file=sys.stderr)
+            return EXIT_ATTENTION
+        code, out, err = git_run(["status", "--porcelain"], repo)
+        if code != 0:
+            print(f"error: cannot read git status in {repo}: "
+                  f"{compact(err.strip() or f'git exited {code}', 200)}", file=sys.stderr)
+            return EXIT_ATTENTION
+        if out.strip():
+            print(f"error: main checkout {repo} is not clean; commit or stash changes "
+                  "before merging", file=sys.stderr)
+            return EXIT_ATTENTION
+        if not git_branch_exists(repo, branch):
+            print(f"error: branch {branch} does not exist in {repo}", file=sys.stderr)
+            return EXIT_ATTENTION
+        target = repo_head_branch(repo)
+        if branch_merged(repo, branch, target) is True:
+            print(f"error: branch {branch} is already merged into {target}; nothing to merge",
+                  file=sys.stderr)
+            return EXIT_ATTENTION
+
+        mcmd = ["merge"]
+        if args.no_ff:
+            mcmd.append("--no-ff")
+        mcmd.extend(["--no-edit", branch])
+        code, out, err = git_run(mcmd, repo, timeout=120.0)
+        if code == 0:
+            hcode, hout, _ = git_run(["rev-parse", "HEAD"], repo)
+            head = hout.strip() if hcode == 0 else ""
+            rec["merged_at"] = utcnow()
+            rec["merge_commit"] = head
+            rec["merge_target"] = target
+            rec["note"] = compact(f"merged {branch} into {target} ({head[:12]})", 300)
+            save_state_unlocked(spath, state)
+            print(f"{rec['id']} merged {branch} into {target} at {head[:12]}")
+            return EXIT_OK
+
+        conflict = False
+        c2, o2, _ = git_run(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], repo)
+        if c2 == 0 and o2.strip():
+            conflict = True
+        if not conflict:
+            c3, o3, _ = git_run(["ls-files", "-u"], repo)
+            if c3 == 0 and o3.strip():
+                conflict = True
+        if conflict:
+            rec["note"] = compact(
+                f"merge conflict merging {branch} into {target}; unresolved", 300)
+            save_state_unlocked(spath, state)
+            print(f"error: merge conflict merging {branch} into {target}. Git is left in a "
+                  f"conflicted state (nothing was auto-aborted or auto-committed).\n"
+                  f"  resolve the conflicts, then: git -C {repo} commit\n"
+                  f"  or abort with:               git -C {repo} merge --abort",
+                  file=sys.stderr)
+            return EXIT_ATTENTION
+        detail = compact(err.strip() or out.strip() or f"git exited {code}", 300)
+        print(f"error: git merge failed: {detail}", file=sys.stderr)
+        return EXIT_ATTENTION
+
+
+# ---------------------------------------------------------------------------
+# Wait -- active records only, reviewer children, per-record deadlines
+# ---------------------------------------------------------------------------
+
+def print_attention(rec):
+    ev = rec.get("evidence") or rec.get("review_evidence") or rec.get("note", "")
+    print(f"ATTENTION {rec['id']} ({rec['pane_id']}): {effective_status(rec)} - "
+          f"{rec.get('reason') or rec.get('result', '')} | "
+          f"evidence: {compact(ev, 200)}; NOT answered", file=sys.stderr)
+
+
+def cmd_wait(args):
+    path = state_path()
+    limit = stall_seconds(args.stall_seconds)
+    with state_lock(path):
+        state = load_state_unlocked(path)
+        if args.id:
+            found = find_records(state, args.id, None)
+            if not found:
+                print(f"error: record {args.id} not found", file=sys.stderr)
+                return EXIT_ATTENTION
+            for rec in list(found):
+                maybe_revive_attention(state, rec, limit)
+                child = review_child_for(state, rec)
+                if child is not None:
+                    maybe_revive_attention(state, child, limit)
+            selected = [r for r in found if not is_settled(r)]
+            if not selected:
+                if args.json:
+                    print(json.dumps(found, indent=2, ensure_ascii=False))
+                else:
+                    print(f"record {args.id} already settled ({found[0].get('status')}); "
+                          "not waited on")
+                return EXIT_OK
+        else:
+            found = find_records(state, None, args.pane)
+            for rec in list(found):
+                maybe_revive_attention(state, rec, limit)
+                child = review_child_for(state, rec)
+                if child is not None:
+                    maybe_revive_attention(state, child, limit)
+            selected = [r for r in found if not is_settled(r)]
+        if not selected:
+            if args.json:
+                print(json.dumps([], indent=2))
+            else:
+                print("no outstanding records to wait for")
+            return EXIT_OK
+        primary_ids = {r["id"] for r in selected}
+        watch_ids = set(primary_ids)
+        for rec in selected:
+            child = review_child_for(state, rec)
+            if child is not None:
+                watch_ids.add(child["id"])
+        save_state_unlocked(path, state)
+
+    start = time.monotonic()
+    poll_s = max(0.2, args.poll_ms / 1000.0)
+    timeout_s = max(0.0, args.timeout / 1000.0)
+    deadlines = {rid: start + timeout_s for rid in watch_ids}
+
+    if not args.json:
+        print(f"waiting on {len(selected)} record(s), timeout {args.timeout}ms, "
+              f"poll {args.poll_ms}ms, stall {int(limit)}s, "
+              f"mode={'any' if args.any else 'all'}")
+
+    code = EXIT_OK
+    while True:
+        with state_lock(path):
+            state = load_state_unlocked(path)
+            all_watch = [r for r in state["records"] if r["id"] in watch_ids]
+            by_id = {r["id"]: r for r in all_watch}
+            # Re-check attention-settled watched records each poll: answering
+            # a prompt in the pane resumes the record instead of ending wait.
+            for rec in list(all_watch):
+                maybe_revive_attention(state, rec, limit)
+            now = time.monotonic()
+            due = [r for r in all_watch
+                   if not is_settled(r) and r.get("status") != "reviewing"
+                   and now >= deadlines[r["id"]]]
+            for rec in due:
+                rec["status"] = "timeout"
+                rec["reason"] = "Timed out"
+                rec["result"] = f"wait timed out after {args.timeout}ms"
+                rec["note"] = "no blind re-send; inspect with status"
+            active = [r for r in all_watch
+                      if not is_settled(r) and r.get("status") != "reviewing"
+                      and now < deadlines[r["id"]]]
+            if active:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(active)) as pool:
+                    results = list(pool.map(
+                        lambda r: (r["id"], agent_get(r["pane_id"])), active))
+                for rid, (agent, gcode, gmsg) in results:
+                    if agent is not None:
+                        record_from_agent(by_id[rid], agent, stall_s=limit)
+                    else:
+                        record_from_agent(by_id[rid], None,
+                                          error=(gcode, gmsg), stall_s=limit)
+            advance_reviews(state, limit)
+            # Include newly created review children in the watch set with same deadline.
+            for rec in state["records"]:
+                if rec.get("parent_id") in primary_ids:
+                    if rec["id"] not in deadlines:
+                        deadlines[rec["id"]] = start + timeout_s
+                        watch_ids.add(rec["id"])
+            primary = [r for r in state["records"] if r["id"] in primary_ids]
+            display = list(primary)
+            append_unique(display, [r for r in state["records"] if r["id"] in watch_ids])
+            save_state_unlocked(path, state)
+
+        settled = [r for r in primary if is_settled(r)]
+        timed_out = [r for r in primary if r["status"] == "timeout"]
+        attention = [r for r in settled if effective_status(r) in ATTENTION]
+
+        if args.any and settled:
+            chosen = attention[0] if attention else settled[0]
+            if not args.json:
+                print(f"first settled: {chosen['id']} {chosen['pane_id']} "
+                      f"{effective_status(chosen)} - {chosen.get('reason') or chosen.get('result', '')}")
+                if effective_status(chosen) == "needs":
+                    print(f"  reason: {chosen.get('reason')} | "
+                          f"evidence: {compact(chosen.get('evidence') or chosen.get('review_evidence', ''), 200)}; "
+                          "NOT answered")
+            code = EXIT_ATTENTION if effective_status(chosen) in ATTENTION else EXIT_OK
+            break
+
+        all_done = len(settled) == len(primary)
+        if all_done or not active:
+            if not args.json:
+                for rec in primary:
+                    print(f"{rec['id']}  {rec['pane_id']:<10} "
+                          f"{effective_status(rec):<12} {rec.get('reason') or rec.get('result', '')}")
+                for rec in attention:
+                    if effective_status(rec) == "needs":
+                        print(f"  reason: {rec.get('reason')} | "
+                              f"evidence: {compact(rec.get('evidence') or rec.get('review_evidence', ''), 200)}; "
+                              "NOT answered")
+                    print_attention(rec)
+            code = (EXIT_ATTENTION if attention
+                    else EXIT_TIMEOUT if timed_out else EXIT_OK)
+            break
+
+        nearest = min(deadlines[r["id"]] - time.monotonic() for r in active)
+        time.sleep(min(poll_s, max(0.05, nearest)))
+
+    if args.json:
+        print(json.dumps(display, indent=2, ensure_ascii=False))
+    return code
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="herdr-fanout",
+        description="Non-blocking concurrent prompt fan-out for Herdr panes.",
+        epilog=(
+            "State: ~/.local/state/herdr-fanout/state.json "
+            "(override with HERDR_FANOUT_STATE). Settled records are frozen, "
+            "except `needs` rows are re-checked and resume once the prompt is "
+            "answered. "
+            "Exit codes: 0 ok (done/idle/accepted), 1 submit failure/refusal or "
+            "needs/error/stopped/stalled, 2 usage, 3 wait timeout."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_submit = sub.add_parser("submit", help="submit prompts to panes concurrently")
+    p_submit.add_argument("--pane", action=PairAction, help="pane ID such as w3:p1")
+    p_submit.add_argument("--prompt", action=PairAction, help="prompt text for preceding/following --pane")
+    p_submit.add_argument("--file", action="append",
+                          help="JSON file of [{pane, prompt}] or "
+                               '{"vars": {...}, "jobs": [...]}')
+    p_submit.add_argument("--var", action="append", metavar="NAME=VALUE",
+                          help="define a template variable for JSON --file jobs "
+                               "(repeatable; e.g. --var name=feature)")
+    p_submit.add_argument("--force", action="store_true",
+                          help="allow submitting to a pane with an active record")
+    p_submit.add_argument("--review-pane", help="optional fresh-eyes reviewer pane for these jobs")
+    p_submit.add_argument("--review-prompt", help="optional reviewer prompt (default auto-generated)")
+    p_submit.add_argument("--cwd", metavar="PATH",
+                          help="working directory for submitted jobs (must already exist)")
+    p_submit.add_argument("--worktree", metavar="REPO",
+                          help="create a fresh git worktree per job using this repository path")
+    p_submit.add_argument("--worktree-base", metavar="REF", default=None,
+                          help="base ref for new worktrees (default HEAD)")
+    p_submit.add_argument("--spawn", action="store_true",
+                          help="SPAWN mode: create a fresh Herdr workspace rooted at each "
+                               "job's worktree and start a fresh agent there (requires --worktree)")
+    p_submit.add_argument("--spawn-kind", metavar="KIND",
+                          help="agent kind to start in the spawned pane (required with --spawn; "
+                               "e.g. codex/opencode/hermes)")
+    p_submit.add_argument("--spawn-label", metavar="LABEL",
+                          help="spawned workspace label (default fanout-<id>)")
+    p_submit.add_argument("--stall-seconds", type=float, default=None,
+                          help="seconds without state change before stalled (default 300)")
+    p_submit.set_defaults(func=cmd_submit)
+
+    def add_filter(p):
+        group = p.add_mutually_exclusive_group()
+        group.add_argument("--id", help="record ID")
+        group.add_argument("--pane", help="pane ID")
+
+    p_status = sub.add_parser("status", help="refresh active tracked records via agent get")
+    add_filter(p_status)
+    p_status.add_argument("--stall-seconds", type=float, default=None,
+                          help="seconds without state change before stalled (default 300)")
+    p_status.add_argument("--json", action="store_true", help="print JSON")
+    p_status.set_defaults(func=cmd_status)
+
+    p_wait = sub.add_parser("wait", help="wait for active records (or one job id)")
+    add_filter(p_wait)
+    p_wait.add_argument("--any", action="store_true", help="return when the first record settles")
+    p_wait.add_argument("--timeout", type=int, default=WAIT_DEFAULT_TIMEOUT_MS,
+                        help=f"per-pane timeout in ms (default {WAIT_DEFAULT_TIMEOUT_MS})")
+    p_wait.add_argument("--poll-ms", type=int, default=WAIT_DEFAULT_POLL_MS,
+                        help=f"poll interval in ms (default {WAIT_DEFAULT_POLL_MS})")
+    p_wait.add_argument("--stall-seconds", type=float, default=None,
+                        help="seconds without state change before stalled (default 300)")
+    p_wait.add_argument("--json", action="store_true", help="print final records as JSON")
+    p_wait.set_defaults(func=cmd_wait)
+
+    p_list = sub.add_parser("list", help="list tracked records without calling herdr")
+    p_list.add_argument("--json", action="store_true", help="print JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_clean = sub.add_parser("clean", help="prune old finished records")
+    p_clean.add_argument("--hours", type=float, default=24.0,
+                         help="prune settled records older than N hours (default 24)")
+    p_clean.add_argument("--all", action="store_true", help="prune all settled records")
+    p_clean.add_argument("--json", action="store_true", help="print JSON")
+    p_clean.set_defaults(func=cmd_clean)
+
+    p_wt = sub.add_parser("worktree",
+                          help="inspect and explicitly manage per-job git worktrees")
+    wt = p_wt.add_subparsers(dest="worktree_command", required=True)
+
+    p_wt_list = wt.add_parser("list",
+                              help="list records with a worktree (read-only git inspection)")
+    p_wt_list.add_argument("--id", help="restrict to a single record id")
+    p_wt_list.add_argument("--json", action="store_true", help="print JSON")
+    p_wt_list.set_defaults(func=cmd_worktree_list)
+
+    p_wt_remove = wt.add_parser("remove", help="remove a record's worktree (explicit)")
+    p_wt_remove.add_argument("--id", required=True, help="record id")
+    p_wt_remove.add_argument("--force", action="store_true",
+                             help="force-remove a dirty worktree and force-delete its branch")
+    p_wt_remove.add_argument("--delete-branch", action="store_true",
+                             help="also delete the worktree branch (git branch -d; -D only with --force)")
+    p_wt_remove.add_argument("--close-workspace", action="store_true",
+                             help="close the record's spawned workspace before removing the "
+                                  "worktree (required while that workspace still exists)")
+    p_wt_remove.set_defaults(func=cmd_worktree_remove)
+
+    p_wt_merge = wt.add_parser("merge",
+                               help="merge a record's worktree branch into the repo's current branch")
+    p_wt_merge.add_argument("--id", required=True, help="record id")
+    p_wt_merge.add_argument("--no-ff", dest="no_ff", action="store_true", default=True,
+                            help="always create a merge commit (default)")
+    p_wt_merge.add_argument("--ff", dest="no_ff", action="store_false",
+                            help="allow a fast-forward merge")
+    p_wt_merge.set_defaults(func=cmd_worktree_merge)
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return args.func(args)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ATTENTION
+
+
+if __name__ == "__main__":
+    sys.exit(main())

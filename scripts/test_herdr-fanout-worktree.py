@@ -1,0 +1,1030 @@
+#!/usr/bin/env python3
+"""Tests for `herdr-fanout worktree list/remove/merge`.
+
+Uses a stub `herdr` executable (no live agents, never prompts a real pane) and
+temporary real git repositories under /tmp. Run:
+
+    python3 test_herdr-fanout-worktree.py
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent / "herdr-fanout"
+
+# Stub `herdr`: a stateful fake (state file at HERDR_STUB_STATE) that records the
+# workspaces, agents and prompts it sees. It never touches a real pane, and flips
+# an agent to "done" once it has been prompted, so `submit` settles and reviews
+# start. Failure injection is available through HERDR_STUB_FAIL_* env vars.
+STUB = '''#!/usr/bin/env python3
+import json, os, sys
+
+STATE_PATH = os.environ.get("HERDR_STUB_STATE")
+
+def load():
+    if STATE_PATH and os.path.exists(STATE_PATH):
+        try:
+            with open(STATE_PATH) as fh:
+                return json.load(fh)
+        except (OSError, ValueError):
+            pass
+    return {"workspaces": [], "agents": [], "prompts": [], "seq": 1}
+
+def save(state):
+    if STATE_PATH:
+        with open(STATE_PATH, "w") as fh:
+            json.dump(state, fh)
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj))
+    sys.exit(0)
+
+def fail(code, message):
+    sys.stderr.write(json.dumps({"error": {"code": code, "message": message}}))
+    sys.exit(1)
+
+def take(argv, flag):
+    if flag in argv:
+        i = argv.index(flag)
+        return argv[i + 1], argv[:i] + argv[i + 2:]
+    return None, argv
+
+argv = sys.argv[1:]
+state = load()
+
+if argv and argv[0] == "workspace":
+    sub = argv[1] if len(argv) > 1 else ""
+    rest = argv[2:]
+    if sub == "create":
+        if os.environ.get("HERDR_STUB_FAIL_WORKSPACE_CREATE"):
+            fail("workspace_create_failed", "stub workspace create failure")
+        label, rest = take(rest, "--label")
+        cwd, rest = take(rest, "--cwd")
+        n = state["seq"]
+        state["seq"] = n + 1
+        ws_id = "w%d" % (n + 1)
+        ws = {"workspace_id": ws_id, "label": label, "cwd": cwd,
+              "root_pane_id": ws_id + ":p1", "tab_id": ws_id + ":t1"}
+        state["workspaces"].append(ws)
+        save(state)
+        out({"result": {
+            "workspace": {"workspace_id": ws_id, "label": label, "cwd": cwd},
+            "tab": {"tab_id": ws["tab_id"]},
+            "root_pane": {"pane_id": ws["root_pane_id"]}}})
+    if sub == "list":
+        out({"result": {"workspaces": [
+            {"workspace_id": w["workspace_id"], "label": w["label"], "cwd": w["cwd"]}
+            for w in state["workspaces"]]}})
+    if sub == "close":
+        ws_id = rest[0] if rest else None
+        before = len(state["workspaces"])
+        state["workspaces"] = [w for w in state["workspaces"]
+                               if w["workspace_id"] != ws_id]
+        save(state)
+        if ws_id and len(state["workspaces"]) == before:
+            fail("workspace_not_found", "no such workspace %s" % ws_id)
+        out({"result": {"ok": True, "closed": ws_id}})
+    out({"result": {}})
+
+if argv and argv[0] == "agent":
+    sub = argv[1] if len(argv) > 1 else ""
+    rest = argv[2:]
+    if sub == "start":
+        if os.environ.get("HERDR_STUB_FAIL_AGENT_START"):
+            fail("agent_start_failed", "stub agent start failure")
+        if os.environ.get("HERDR_STUB_AGENT_NOT_READY"):
+            fail("agent_not_ready", "stub agent blocked during startup")
+        name = rest[0] if rest else "agent"
+        kind, _ = take(rest, "--kind")
+        pane, _ = take(rest, "--pane")
+        state["agents"].append({"name": name, "kind": kind, "pane_id": pane})
+        save(state)
+        out({"result": {"agent": {"pane_id": pane, "agent": name, "agent_kind": kind}}})
+    pane = rest[0] if rest else "w1:p1"
+    if sub == "get":
+        prompted = any(p["pane_id"] == pane for p in state["prompts"])
+        agent_obj = {
+            "pane_id": pane,
+            "agent_status": "done" if prompted else "working",
+            "revision": 3 if prompted else 2,
+            "state_change_seq": 3 if prompted else 2,
+            "completion_seq": 1,
+            "workspace_id": pane.split(":")[0],
+            "terminal_title_stripped": "stub", "agent": "stub"}
+        ov = (state.get("agents_override") or {}).get(pane)
+        if isinstance(ov, dict):
+            agent_obj.update(ov)
+        out({"result": {"agent": agent_obj}})
+    if sub == "prompt":
+        text = rest[1] if len(rest) > 1 else ""
+        state["prompts"].append({"pane_id": pane, "text": text})
+        save(state)
+        out({"result": {"ok": True}})
+    if sub == "read":
+        source = None
+        if "--source" in rest:
+            source = rest[rest.index("--source") + 1]
+        if source == "recent-unwrapped":
+            sys.stdout.write("REVIEW: PASS\\n")
+        else:
+            sys.stdout.write("stub screen\\n")
+        sys.exit(0)
+    if sub == "explain":
+        out({"result": {}})
+out({"result": {}})
+'''
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="herdr-wt-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        stub = self.bin / "herdr"
+        stub.write_text(STUB)
+        stub.chmod(0o755)
+        self.state = self.tmp / "state.json"
+        self.wtroot = self.tmp / "worktrees"
+
+        self.env = dict(os.environ)
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env.get("PATH", "")
+        self.env["HERDR_FANOUT_STATE"] = str(self.state)
+        self.env["HERDR_FANOUT_WORKTREE_ROOT"] = str(self.wtroot)
+        self.env["HERDR_STUB_STATE"] = str(self.tmp / "herdr-stub.json")
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.tmp / "gitconfig-none")
+        self.env["GIT_CONFIG_SYSTEM"] = str(self.tmp / "gitconfig-none")
+        self.env["GIT_AUTHOR_NAME"] = self.env["GIT_COMMITTER_NAME"] = "Test"
+        self.env["GIT_AUTHOR_EMAIL"] = self.env["GIT_COMMITTER_EMAIL"] = "t@example.com"
+        self.env["CODEX_HOME"] = str(self.tmp / "codex-home")
+
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=self.repo)
+        self.git("config", "user.email", "t@example.com", cwd=self.repo)
+        self.git("config", "user.name", "Test", cwd=self.repo)
+        (self.repo / "a.txt").write_text("base\n")
+        self.git("add", "a.txt", cwd=self.repo)
+        self.git("commit", "-q", "-m", "initial", cwd=self.repo)
+
+    # -- helpers -----------------------------------------------------------
+    def git(self, *args, cwd):
+        return subprocess.run(["git", "-C", str(cwd), *args], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def fanout(self, *args):
+        return subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def records(self):
+        return json.loads(self.state.read_text())["records"]
+
+    def record(self, rid):
+        return next(r for r in self.records() if r["id"] == rid)
+
+    def stub_state(self):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        return json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": []}
+
+    def submit_worktree(self, pane="w1:p1"):
+        r = self.fanout("submit", "--worktree", str(self.repo),
+                        "--pane", pane, "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return [x for x in self.records() if x.get("worktree_path")][-1]
+
+    def commit_in_worktree(self, rec, name, content, msg="work"):
+        wt = Path(rec["worktree_path"])
+        (wt / name).write_text(content)
+        self.git("add", name, cwd=wt)
+        self.git("commit", "-q", "-m", msg, cwd=wt)
+
+
+class RepoInitTests(Base):
+    def test_missing_repo_is_bootstrapped(self):
+        repo = self.tmp / "new" / "proj"
+        self.assertFalse(repo.exists())
+        r = self.fanout("submit", "--worktree", str(repo), "--pane", "w1:p1",
+                        "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("worktree_path")][-1]
+        self.assertTrue(rec["worktree_repo_initialized"])
+        self.assertEqual(rec["worktree_repo"], str(repo.resolve()))
+        self.assertTrue(repo.is_dir())
+        log = self.git("log", "--oneline", cwd=repo).stdout.splitlines()
+        self.assertEqual(len(log), 1, log)
+        self.assertIn("Initial commit", log[0])
+        self.assertTrue(Path(rec["worktree_path"]).is_dir())
+        branch = self.git("rev-parse", "--abbrev-ref", "HEAD",
+                          cwd=rec["worktree_path"]).stdout.strip()
+        self.assertEqual(branch, rec["worktree_branch"])
+
+    def test_empty_existing_dir_is_bootstrapped(self):
+        repo = self.tmp / "emptyproj"
+        repo.mkdir()
+        r = self.fanout("submit", "--worktree", str(repo), "--pane", "w1:p1",
+                        "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("worktree_path")][-1]
+        self.assertTrue(rec["worktree_repo_initialized"])
+        self.assertEqual(rec["worktree_repo"], str(repo.resolve()))
+        self.assertEqual(self.git("log", "--oneline", cwd=repo).stdout.count("\n"), 1)
+
+    def test_existing_git_repo_not_marked_initialized(self):
+        rec = self.submit_worktree()
+        self.assertFalse(rec["worktree_repo_initialized"])
+
+    def test_nonempty_non_git_dir_still_refused_untouched(self):
+        repo = self.tmp / "notgit"
+        repo.mkdir()
+        (repo / "keep.txt").write_text("keep\n")
+        r = self.fanout("submit", "--worktree", str(repo), "--pane", "w1:p1",
+                        "--prompt", "x")
+        self.assertEqual(r.returncode, 1)
+        rec = self.records()[-1]
+        self.assertEqual(rec["status"], "error")
+        self.assertIn("Invalid worktree repo", rec["reason"])
+        self.assertEqual((repo / "keep.txt").read_text(), "keep\n")
+        self.assertEqual(sorted(p.name for p in repo.iterdir()), ["keep.txt"])
+        self.assertEqual(self.stub_state()["prompts"], [])
+
+    def test_spawn_on_missing_repo(self):
+        repo = self.tmp / "brand" / "newproj"
+        r = self.fanout("submit", "--worktree", str(repo), "--spawn",
+                        "--spawn-kind", "codex", "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertTrue(rec["worktree_repo_initialized"])
+        self.assertTrue(Path(rec["worktree_path"]).is_dir())
+
+
+class ListTests(Base):
+    def test_list_table_and_json(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "b.txt", "hi\n")
+
+        before = self.state.read_text()
+        r = self.fanout("worktree", "list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(rec["id"], r.stdout)
+        self.assertIn(rec["worktree_branch"], r.stdout)
+        # list must be read-only: state file unchanged
+        self.assertEqual(before, self.state.read_text())
+
+        rj = self.fanout("worktree", "list", "--json")
+        row = next(d for d in json.loads(rj.stdout) if d["id"] == rec["id"])
+        self.assertTrue(row["present"])
+        self.assertIs(row["dirty"], False)
+        self.assertIs(row["merged"], False)
+        self.assertEqual(row["merge_target"], "main")
+        self.assertEqual(row["merged_into"], "no (main)")
+        self.assertEqual(row["branch"], rec["worktree_branch"])
+
+    def test_list_dirty_flag(self):
+        rec = self.submit_worktree()
+        (Path(rec["worktree_path"]) / "uncommitted.txt").write_text("x\n")
+        rj = self.fanout("worktree", "list", "--id", rec["id"], "--json")
+        row = json.loads(rj.stdout)[0]
+        self.assertIs(row["dirty"], True)
+
+    def test_list_unknown_id(self):
+        r = self.fanout("worktree", "list", "--id", "fnope0000")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not found", r.stderr)
+
+    def test_list_no_records(self):
+        r = self.fanout("worktree", "list")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("no worktree records", r.stdout)
+
+
+class MergeTests(Base):
+    def test_merge_success_records_fields(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "b.txt", "hi\n")
+
+        r = self.fanout("worktree", "merge", "--id", rec["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.repo / "b.txt").exists(), "branch content merged into main")
+
+        row = self.record(rec["id"])
+        self.assertIn("merged_at", row)
+        self.assertEqual(row["merge_target"], "main")
+        self.assertTrue(row["merge_commit"])
+        self.assertEqual(self.git("cat-file", "-e", row["merge_commit"], cwd=self.repo).returncode, 0)
+
+        # list now reports merged into main
+        rj = self.fanout("worktree", "list", "--id", rec["id"], "--json")
+        d = json.loads(rj.stdout)[0]
+        self.assertIs(d["merged"], True)
+        self.assertEqual(d["merged_into"], "main")
+
+    def test_merge_already_merged_refuses(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "b.txt", "hi\n")
+        self.assertEqual(self.fanout("worktree", "merge", "--id", rec["id"]).returncode, 0)
+        head_before = self.git("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+
+        r = self.fanout("worktree", "merge", "--id", rec["id"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already merged", r.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.repo).stdout.strip(), head_before)
+
+    def test_merge_refuses_dirty_main(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "b.txt", "hi\n")
+        (self.repo / "a.txt").write_text("dirty\n")  # uncommitted change in main checkout
+
+        r = self.fanout("worktree", "merge", "--id", rec["id"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not clean", r.stderr)
+        self.assertFalse((self.repo / "b.txt").exists())
+
+    def test_merge_conflict_leaves_conflict_state(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "a.txt", "from-branch\n", msg="branch change")
+        (self.repo / "a.txt").write_text("from-main\n")
+        self.git("add", "a.txt", cwd=self.repo)
+        self.git("commit", "-q", "-m", "main change", cwd=self.repo)
+
+        r = self.fanout("worktree", "merge", "--id", rec["id"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("conflict", r.stderr.lower())
+        # git left in a conflicted (unresolved) state
+        self.assertEqual(
+            self.git("rev-parse", "--verify", "--quiet", "MERGE_HEAD", cwd=self.repo).returncode, 0)
+        # clean up in the test only (the tool never auto-aborts)
+        self.git("merge", "--abort", cwd=self.repo)
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.repo).stdout.strip(), "")
+
+    def test_merge_unknown_id(self):
+        r = self.fanout("worktree", "merge", "--id", "fnope0000")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not found", r.stderr)
+
+
+class RemoveTests(Base):
+    def test_remove_clean_delete_branch(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "b.txt", "hi\n")
+        self.assertEqual(self.fanout("worktree", "merge", "--id", rec["id"]).returncode, 0)
+        wt, branch = rec["worktree_path"], rec["worktree_branch"]
+
+        r = self.fanout("worktree", "remove", "--id", rec["id"], "--delete-branch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(Path(wt).exists())
+        self.assertNotEqual(
+            self.git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}", cwd=self.repo).returncode, 0)
+
+        row = self.record(rec["id"])
+        self.assertTrue(row["worktree_removed_bool"])
+        self.assertTrue(row["worktree_branch_deleted"])
+        self.assertIn("worktree_removed_at", row)
+
+    def test_remove_dirty_refused_then_forced(self):
+        rec = self.submit_worktree()
+        wt = Path(rec["worktree_path"])
+        (wt / "dirty.txt").write_text("uncommitted\n")  # untracked -> dirty
+
+        r = self.fanout("worktree", "remove", "--id", rec["id"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("uncommitted changes", r.stderr)
+        self.assertTrue(wt.exists(), "worktree left intact after refusal")
+
+        r2 = self.fanout("worktree", "remove", "--id", rec["id"], "--force")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(wt.exists())
+
+    def test_remove_missing_path_prunes(self):
+        rec = self.submit_worktree()
+        wt = Path(rec["worktree_path"])
+        shutil.rmtree(wt)
+        self.assertFalse(wt.exists())
+
+        r = self.fanout("worktree", "remove", "--id", rec["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("already gone", r.stdout)
+        row = self.record(rec["id"])
+        self.assertTrue(row["worktree_removed_bool"])
+        # registration pruned from the repo
+        self.assertNotIn(rec["worktree_path"],
+                         self.git("worktree", "list", "--porcelain", cwd=self.repo).stdout)
+
+    def test_remove_delete_branch_unmerged_refused(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "b.txt", "hi\n")  # not merged
+        r = self.fanout("worktree", "remove", "--id", rec["id"], "--delete-branch")
+        # worktree removed, but branch not merged -> refusal (exit 1), branch kept
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not fully merged", r.stderr)
+        self.assertFalse(Path(rec["worktree_path"]).exists())
+        self.assertEqual(
+            self.git("show-ref", "--verify", "--quiet",
+                     f"refs/heads/{rec['worktree_branch']}", cwd=self.repo).returncode, 0)
+        self.assertFalse(self.record(rec["id"])["worktree_branch_deleted"])
+
+    def test_remove_unknown_and_non_worktree(self):
+        r = self.fanout("worktree", "remove", "--id", "fnope0000")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not found", r.stderr)
+
+        r2 = self.fanout("submit", "--pane", "w2:p1", "--prompt", "x")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        nid = [x for x in self.records() if not x.get("worktree_path")][-1]["id"]
+        r3 = self.fanout("worktree", "remove", "--id", nid)
+        self.assertEqual(r3.returncode, 1)
+        self.assertIn("no worktree", r3.stderr)
+
+
+class SpawnTests(Base):
+    def spawn(self, *extra, prompt="do the work"):
+        return self.fanout("submit", "--worktree", str(self.repo),
+                           "--spawn", "--spawn-kind", "codex", *extra,
+                           "--prompt", prompt)
+
+    def spawn_record(self, *extra):
+        r = self.spawn(*extra)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return [x for x in self.records() if x.get("spawned")][-1]
+
+    def test_spawn_creates_workspace_at_worktree_and_prompts_root_pane(self):
+        rec = self.spawn_record()
+        self.assertTrue(rec["spawned"])
+        self.assertEqual(rec["spawn_kind"], "codex")
+        self.assertTrue(rec["spawned_workspace_id"])
+        self.assertTrue(rec["spawned_pane_id"])
+        self.assertTrue(rec["spawned_tab_id"])
+        self.assertEqual(rec["pane_id"], rec["spawned_pane_id"])
+        self.assertEqual(rec["spawned_agent_name"], "fanout-" + rec["id"])
+        self.assertEqual(rec["spawn_label"], "fanout-" + rec["id"])
+        self.assertTrue(rec["spawned_at"])
+
+        st = self.stub_state()
+        ws = [w for w in st["workspaces"] if w["workspace_id"] == rec["spawned_workspace_id"]]
+        self.assertEqual(len(ws), 1)
+        # true isolation: the new workspace root pane cwd IS the worktree path
+        self.assertEqual(Path(ws[0]["cwd"]).resolve(), Path(rec["worktree_path"]).resolve())
+        ag = [a for a in st["agents"] if a["pane_id"] == rec["spawned_pane_id"]]
+        self.assertEqual(len(ag), 1)
+        self.assertEqual(ag[0]["kind"], "codex")
+        prompts = [p for p in st["prompts"] if p["pane_id"] == rec["spawned_pane_id"]]
+        self.assertTrue(prompts, "spawned root pane was prompted")
+        self.assertIn("worktree", prompts[-1]["text"].lower())
+
+    def test_spawn_label_override(self):
+        rec = self.spawn_record("--spawn-label", "mylabel")
+        self.assertEqual(rec["spawn_label"], "mylabel")
+        st = self.stub_state()
+        ws = [w for w in st["workspaces"] if w["workspace_id"] == rec["spawned_workspace_id"]][0]
+        self.assertEqual(ws["label"], "mylabel")
+
+    def test_json_spawn_string_kind(self):
+        f = self.tmp / "j1.json"
+        f.write_text(json.dumps([{"spawn": "codex", "prompt": "a",
+                                  "worktree": str(self.repo)}]))
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertEqual(rec["spawn_kind"], "codex")
+        self.assertEqual(rec["spawn_label"], "fanout-" + rec["id"])
+
+    def test_json_spawn_bool_with_kind_and_label(self):
+        f = self.tmp / "j2.json"
+        f.write_text(json.dumps([{"spawn": True, "spawn_kind": "opencode",
+                                  "spawn_label": "jl", "prompt": "b",
+                                  "worktree": str(self.repo)}]))
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertEqual(rec["spawn_kind"], "opencode")
+        self.assertEqual(rec["spawn_label"], "jl")
+
+    def test_spawn_without_worktree_refused(self):
+        r = self.fanout("submit", "--spawn", "--spawn-kind", "codex", "--prompt", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("worktree", (r.stderr + r.stdout).lower())
+        self.assertEqual(self.stub_state()["workspaces"], [])  # no resources created
+        rec = self.records()[-1]
+        self.assertEqual(rec["status"], "error")
+        self.assertIsNone(rec["spawned_workspace_id"])
+        self.assertFalse(rec["spawned"])
+
+    def test_spawn_kind_required(self):
+        r = self.fanout("submit", "--worktree", str(self.repo), "--spawn", "--prompt", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("spawn-kind", r.stderr.lower())
+        self.assertEqual(self.stub_state()["workspaces"], [])
+
+    def test_pane_with_spawn_refused(self):
+        r = self.fanout("submit", "--worktree", str(self.repo), "--spawn",
+                        "--spawn-kind", "codex", "--pane", "w1:p1", "--prompt", "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("spawn", r.stderr.lower())
+        self.assertEqual(self.stub_state()["workspaces"], [])
+
+    def test_workspace_create_failure_recorded(self):
+        self.env["HERDR_STUB_FAIL_WORKSPACE_CREATE"] = "1"
+        r = self.spawn()
+        self.assertEqual(r.returncode, 1)
+        rec = [x for x in self.records() if x.get("worktree_path")][-1]
+        self.assertEqual(rec["status"], "error")
+        self.assertIn("Workspace create", rec["reason"])
+        self.assertIsNone(rec["spawned_workspace_id"])
+        self.assertTrue(rec["worktree_path"])  # worktree was still created and recorded
+        self.assertEqual(self.stub_state()["workspaces"], [])
+
+    def test_agent_start_failure_recorded_and_cleanup(self):
+        self.env["HERDR_STUB_FAIL_AGENT_START"] = "1"
+        r = self.spawn()
+        self.assertEqual(r.returncode, 1)
+        rec = [x for x in self.records() if x.get("spawned_workspace_id")][-1]
+        self.assertEqual(rec["status"], "error")
+        self.assertTrue(rec["spawned_workspace_id"])
+        self.assertTrue(rec["workspace_closed"])  # cleanup attempted
+        self.assertTrue(rec["spawned_workspace_closed_at"])
+        # the just-created workspace was closed; no leak
+        st = self.stub_state()
+        self.assertEqual(
+            [w for w in st["workspaces"] if w["workspace_id"] == rec["spawned_workspace_id"]], [])
+
+    def test_agent_not_ready_recorded_and_cleanup(self):
+        self.env["HERDR_STUB_AGENT_NOT_READY"] = "1"
+        r = self.spawn()
+        self.assertEqual(r.returncode, 1)
+        rec = [x for x in self.records() if x.get("spawned_workspace_id")][-1]
+        self.assertIn("blocked", rec["reason"].lower())
+        self.assertTrue(rec["workspace_closed"])
+
+    def test_non_spawn_pane_submit_has_no_spawn_fields(self):
+        r = self.fanout("submit", "--pane", "w1:p1", "--prompt", "x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.records()[-1]
+        self.assertFalse(rec["spawned"])
+        self.assertIsNone(rec["spawned_workspace_id"])
+        self.assertIsNone(rec["spawned_pane_id"])
+
+    def test_codex_spawn_adds_repo_folder_trust_once(self):
+        rec = self.spawn_record()
+        self.assertTrue(rec["codex_trust_added"])
+        cfg = Path(self.env["CODEX_HOME"]) / "config.toml"
+        text = cfg.read_text()
+        root = str(self.repo.resolve())
+        self.assertIn(f'[projects."{root}"]', text)
+        self.assertEqual(text.count(f'[projects."{root}"]'), 1)
+        # second spawn in the same repo reuses the existing trust entry
+        r = self.spawn()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec2 = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertFalse(rec2["codex_trust_added"])
+        self.assertEqual(cfg.read_text().count(f'[projects."{root}"]'), 1)
+
+    def test_non_codex_spawn_leaves_codex_config_alone(self):
+        r = self.fanout("submit", "--worktree", str(self.repo), "--spawn",
+                        "--spawn-kind", "opencode", "--prompt", "x")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertFalse(rec["codex_trust_added"])
+        self.assertFalse((Path(self.env["CODEX_HOME"]) / "config.toml").exists())
+
+
+class SpawnLifecycleTests(Base):
+    def _spawn(self):
+        r = self.fanout("submit", "--worktree", str(self.repo), "--spawn",
+                        "--spawn-kind", "codex", "--prompt", "x")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return [x for x in self.records() if x.get("spawned")][-1]
+
+    def test_list_shows_spawned_column_and_json_fields(self):
+        rec = self._spawn()
+        r = self.fanout("worktree", "list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("SPAWNED", r.stdout)
+        self.assertIn(rec["spawned_workspace_id"], r.stdout)
+        rj = self.fanout("worktree", "list", "--json")
+        row = next(d for d in json.loads(rj.stdout) if d["id"] == rec["id"])
+        self.assertTrue(row["spawned"])
+        self.assertEqual(row["spawned_workspace_id"], rec["spawned_workspace_id"])
+        self.assertEqual(row["spawned_pane_id"], rec["spawned_pane_id"])
+        self.assertEqual(row["spawn_kind"], "codex")
+        self.assertEqual(row["spawned_agent_name"], rec["spawned_agent_name"])
+
+    def test_remove_refuses_while_spawned_workspace_live(self):
+        rec = self._spawn()
+        r = self.fanout("worktree", "remove", "--id", rec["id"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("spawned workspace", r.stderr.lower())
+        self.assertIn("--close-workspace", r.stderr)
+        self.assertTrue(Path(rec["worktree_path"]).exists())
+
+    def test_remove_close_workspace_then_removes(self):
+        rec = self._spawn()
+        ws = rec["spawned_workspace_id"]
+        r = self.fanout("worktree", "remove", "--id", rec["id"], "--close-workspace")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(Path(rec["worktree_path"]).exists())
+        row = self.record(rec["id"])
+        self.assertTrue(row["workspace_closed"])
+        self.assertTrue(row["spawned_workspace_closed_at"])
+        self.assertTrue(row["worktree_removed_bool"])
+        st = self.stub_state()
+        self.assertEqual([w for w in st["workspaces"] if w["workspace_id"] == ws], [])
+
+    def test_remove_proceeds_when_spawned_workspace_gone(self):
+        rec = self._spawn()
+        # Simulate the workspace already being gone, then remove without the flag.
+        st = self.stub_state()
+        st["workspaces"] = [w for w in st["workspaces"]
+                            if w["workspace_id"] != rec["spawned_workspace_id"]]
+        Path(self.env["HERDR_STUB_STATE"]).write_text(json.dumps(st))
+        r = self.fanout("worktree", "remove", "--id", rec["id"])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse(Path(rec["worktree_path"]).exists())
+        self.assertTrue(self.record(rec["id"])["workspace_closed"])
+
+    def test_spawn_and_non_spawn_merge_unchanged(self):
+        # merge works on the branch whether spawned or not; workspace not closed
+        rec = self._spawn()
+        wt = Path(rec["worktree_path"])
+        (wt / "b.txt").write_text("hi\n")
+        self.git("add", "b.txt", cwd=wt)
+        self.git("commit", "-q", "-m", "work", cwd=wt)
+        r = self.fanout("worktree", "merge", "--id", rec["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.record(rec["id"])
+        self.assertIn("merged_at", row)
+        self.assertIsNone(row["workspace_closed"])  # merge never closes spawned workspace
+
+
+class AttentionReviveTests(Base):
+    """Re-checking `needs` records after the human answers the prompt."""
+
+    def edit_records(self, fn):
+        s = json.loads(self.state.read_text())
+        fn(s)
+        self.state.write_text(json.dumps(s))
+
+    def set_agent_override(self, pane, **kw):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("agents_override", {})[pane] = kw
+        p.write_text(json.dumps(st))
+
+    def make_needs(self, rid, fp_status="blocked", rev=5, sseq=5):
+        def fn(s):
+            rec = next(r for r in s["records"] if r["id"] == rid)
+            rec["status"] = "needs"
+            rec["reason"] = "Asks permission"
+            rec["evidence"] = "state=blocked | visible_blocker=True"
+            rec["result"] = "needs: Asks permission; NOT answered"
+            rec["note"] = "manual inspection required"
+            rec["last_seen_agent_status"] = fp_status
+            rec["last_seen_revision"] = rev
+            rec["last_seen_state_change_seq"] = sseq
+            rec["last_observed_fp"] = json.dumps([fp_status, rev, sseq], sort_keys=True)
+        self.edit_records(fn)
+
+    def test_still_blocked_prompt_stays_frozen(self):
+        self.fanout("submit", "--pane", "w1:p1", "--prompt", "do the work")
+        rid = self.records()[-1]["id"]
+        self.make_needs(rid)
+        self.set_agent_override("w1:p1", agent_status="blocked",
+                                revision=5, state_change_seq=5)
+        r = self.fanout("status", "--id", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "needs")
+        self.assertEqual(rec["reason"], "Asks permission")
+        self.assertEqual(rec["result"], "needs: Asks permission; NOT answered")
+        self.assertIn("NOT answered", r.stdout)
+
+    def test_answered_prompt_resumes_worker_to_done(self):
+        self.fanout("submit", "--pane", "w1:p1", "--prompt", "do the work")
+        rid = self.records()[-1]["id"]
+        self.make_needs(rid)
+        self.set_agent_override("w1:p1", agent_status="done",
+                                revision=8, state_change_seq=8)
+        r = self.fanout("status", "--id", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "done")
+        self.assertNotIn("needs", r.stdout)
+
+    def test_answered_prompt_resumes_into_working(self):
+        self.fanout("submit", "--pane", "w1:p1", "--prompt", "do the work")
+        rid = self.records()[-1]["id"]
+        self.make_needs(rid)
+        self.set_agent_override("w1:p1", agent_status="working",
+                                revision=8, state_change_seq=8)
+        r = self.fanout("status", "--id", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "working")
+        self.assertEqual(rec["result"], "working (activity observed)")
+
+    def test_answered_reviewer_prompt_accepts_worker(self):
+        r0 = self.fanout("submit", "--pane", "w1:p1", "--review-pane", "w1:p2",
+                         "--prompt", "do the work")
+        self.assertEqual(r0.returncode, 0, r0.stderr + r0.stdout)
+        worker = [x for x in self.records() if x.get("review_id")][-1]
+        child_id = worker["review_id"]
+
+        def fn(s):
+            w = next(r for r in s["records"] if r["id"] == worker["id"])
+            w.update(status="needs", reason="Reviewer: Needs your attention",
+                     evidence="Needs your attention: manual inspection required",
+                     result="needs: Reviewer: Needs your attention; NOT answered",
+                     note="reviewer attention; not answered",
+                     review_status="attention", review_verdict=None,
+                     review_settled_at="2026-01-01T00:00:00+00:00")
+            c = next(r for r in s["records"] if r["id"] == child_id)
+            c.update(status="needs", reason="Asks permission",
+                     evidence="state=blocked | visible_blocker=True",
+                     result="needs: Asks permission; NOT answered",
+                     note="manual inspection required",
+                     last_seen_agent_status="blocked", last_seen_revision=5,
+                     last_seen_state_change_seq=5,
+                     last_observed_fp=json.dumps(["blocked", 5, 5], sort_keys=True))
+        self.edit_records(fn)
+        self.set_agent_override("w1:p2", agent_status="done",
+                                revision=9, state_change_seq=9)
+        r = self.fanout("status", "--id", worker["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        w = self.record(worker["id"])
+        self.assertEqual(w["status"], "accepted")
+        self.assertEqual(w["review_status"], "passed")
+        self.assertEqual(w["review_verdict"], "PASS")
+
+
+class SpawnReviewTests(Base):
+    def test_review_pane_matching_worker_pane_is_refused(self):
+        # stub layout: first spawned workspace is w2 and its root pane w2:p1
+        r = self.fanout("submit", "--worktree", str(self.repo), "--spawn",
+                        "--spawn-kind", "codex", "--review-pane", "w2:p1",
+                        "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertEqual(worker["pane_id"], "w2:p1")
+        row = self.record(worker["id"])
+        self.assertEqual(row["status"], "done")  # finished work stays visible
+        self.assertEqual(row["review_status"], "error")
+        self.assertIsNone(row["review_id"])
+        prompts = [p for p in self.stub_state()["prompts"] if p["pane_id"] == "w2:p1"]
+        self.assertEqual(len(prompts), 1)  # worker prompt only; no review prompt
+
+    def test_reviewer_flow_with_spawned_worker(self):
+        r = self.fanout("submit", "--worktree", str(self.repo), "--spawn",
+                        "--spawn-kind", "codex", "--review-pane", "w9:p1",
+                        "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertTrue(worker["review_id"])
+        self.assertEqual(worker["review_pane"], "w9:p1")
+        child = self.record(worker["review_id"])
+        self.assertEqual(child["kind"], "review")
+        self.assertEqual(child["pane_id"], "w9:p1")
+        self.assertTrue(worker["spawned_workspace_id"])
+        reviewer_prompts = [p for p in self.stub_state()["prompts"] if p["pane_id"] == "w9:p1"]
+        self.assertTrue(reviewer_prompts, "reviewer pane was prompted")
+
+        # The reviewer flow completes (worker accepted); spawn fields are retained.
+        w = self.fanout("wait", "--id", worker["id"], "--timeout", "8000")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        row = self.record(worker["id"])
+        self.assertEqual(row["status"], "accepted")
+        self.assertEqual(row["review_status"], "passed")
+        self.assertEqual(row["spawned_workspace_id"], worker["spawned_workspace_id"])
+        self.assertEqual(row["spawned_pane_id"], worker["spawned_pane_id"])
+        self.assertTrue(row["spawned"])
+
+
+class TemplateTests(Base):
+    """JSON template/variable support for submit --file (stub herdr, no agents)."""
+
+    def json_file(self, name, payload):
+        f = self.tmp / name
+        f.write_text(json.dumps(payload))
+        return f
+
+    def last_record(self):
+        return self.records()[-1]
+
+    def all_prompt_texts(self):
+        return [p["text"] for p in self.stub_state().get("prompts", [])]
+
+    def test_array_with_cli_var(self):
+        f = self.json_file("t1.json", [{"pane": "w1:p1", "prompt": "run {{name}}"}])
+        r = self.fanout("submit", "--file", str(f), "--var", "name=hello")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = self.last_record()
+        self.assertEqual(rec["prompt"], "run hello")
+        self.assertNotIn("{{", rec["prompt"])
+        self.assertIn("run hello", self.all_prompt_texts()[-1])
+
+    def test_cli_var_equals_form_and_repeatable(self):
+        f = self.json_file("t2.json", [{"pane": "w1:p1", "prompt": "{{a}}-{{b}}"}])
+        r = self.fanout("submit", "--file", str(f), "--var=a=one", "--var", "b=two")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_record()["prompt"], "one-two")
+
+    def test_empty_cli_var_value_allowed(self):
+        f = self.json_file("t3.json", [{"pane": "w1:p1", "prompt": "x{{name}}y"}])
+        r = self.fanout("submit", "--file", str(f), "--var", "name=")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_record()["prompt"], "xy")
+
+    def test_object_vars_jobs_spawn_and_worktree(self):
+        payload = {"vars": {"repo": str(self.repo), "name": "feature"},
+                   "jobs": [{"prompt": "Create {{name}}.txt",
+                             "worktree": "{{repo}}",
+                             "review_pane": "w9:p1",
+                             "spawn": "codex"}]}
+        f = self.json_file("t4.json", payload)
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertEqual(rec["spawn_kind"], "codex")
+        self.assertEqual(Path(rec["worktree_repo"]).resolve(), self.repo.resolve())
+        self.assertIn("Create feature.txt", rec["prompt"])
+        self.assertNotIn("{{", rec["prompt"])
+        spawned_prompts = [p["text"] for p in self.stub_state()["prompts"]
+                           if p["pane_id"] == rec["spawned_pane_id"]]
+        self.assertTrue(spawned_prompts)
+        self.assertIn("Create feature.txt", spawned_prompts[-1])
+
+    def test_precedence_toplevel_lt_cli_lt_job(self):
+        payload = {"vars": {"name": "top"},
+                   "jobs": [{"pane": "w1:p1", "prompt": "{{name}}"},
+                            {"pane": "w2:p1", "prompt": "{{name}}",
+                             "vars": {"name": "job"}}]}
+        f = self.json_file("t5.json", payload)
+        r = self.fanout("submit", "--file", str(f), "--var", "name=cli")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        recs = self.records()
+        self.assertEqual(recs[0]["prompt"], "cli")   # CLI overrides top-level file vars
+        self.assertEqual(recs[1]["prompt"], "job")   # job vars are most specific
+
+    def test_toplevel_var_used_when_no_cli_or_job(self):
+        payload = {"vars": {"name": "top"}, "jobs": [{"pane": "w1:p1", "prompt": "{{name}}"}]}
+        f = self.json_file("t6.json", payload)
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_record()["prompt"], "top")
+
+    def test_number_and_bool_var_stringified(self):
+        payload = {"vars": {"n": 7, "flag": True},
+                   "jobs": [{"pane": "w1:p1", "prompt": "n={{n}} f={{flag}}"}]}
+        f = self.json_file("t7.json", payload)
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_record()["prompt"], "n=7 f=true")
+
+    def test_builtins_in_prompt_and_review_prompt(self):
+        payload = [{"pane": "w1:p1", "worktree": str(self.repo),
+                    "review_pane": "w9:p1",
+                    "prompt": "id={{id}} wt={{worktree_path}} br={{worktree_branch}} pane={{pane}}",
+                    "review_prompt": "rid={{id}} rbr={{worktree_branch}}"}]
+        f = self.json_file("t8.json", payload)
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x["kind"] == "worker"][-1]
+        self.assertIn(rec["id"], rec["prompt"])
+        self.assertIn(rec["worktree_path"], rec["prompt"])
+        self.assertIn(rec["worktree_branch"], rec["prompt"])
+        self.assertIn("w1:p1", rec["prompt"])
+        self.assertNotIn("{{", rec["prompt"])
+        self.assertIn(rec["id"], rec["review_prompt"])
+        self.assertIn(rec["worktree_branch"], rec["review_prompt"])
+        self.assertNotIn("{{", rec["review_prompt"])
+
+    def test_builtin_unset_optional_is_empty(self):
+        f = self.json_file("t9.json",
+                           [{"pane": "w1:p1", "prompt": "sp={{worktree_path}}end"}])
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_record()["prompt"], "sp=end")
+
+    def test_spawn_label_templating(self):
+        payload = [{"worktree": str(self.repo), "spawn": "codex",
+                    "spawn_label": "job-{{id}}", "prompt": "x"}]
+        f = self.json_file("t10.json", payload)
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertEqual(rec["spawn_label"], "job-" + rec["id"])
+        ws = [w for w in self.stub_state()["workspaces"]
+              if w["workspace_id"] == rec["spawned_workspace_id"]][0]
+        self.assertEqual(ws["label"], "job-" + rec["id"])
+
+    def test_unresolved_prompt_var_errors_without_prompt(self):
+        f = self.json_file("t11.json", [{"pane": "w1:p1", "prompt": "hi {{missing}}"}])
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        rec = self.last_record()
+        self.assertEqual(rec["status"], "error")
+        self.assertEqual(rec["reason"], "Template unresolved")
+        self.assertIn("missing", rec["evidence"])
+        self.assertEqual(self.stub_state().get("prompts", []), [])
+
+    def test_unresolved_config_var_creates_no_resources(self):
+        f = self.json_file("t12.json",
+                           [{"worktree": "{{nope}}", "spawn": "codex", "prompt": "ok"}])
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        rec = self.last_record()
+        self.assertEqual(rec["status"], "error")
+        self.assertEqual(rec["reason"], "Template unresolved")
+        self.assertIn("nope", rec["evidence"])
+        self.assertEqual(self.stub_state().get("workspaces", []), [])
+        self.assertEqual(self.stub_state().get("prompts", []), [])
+        self.assertFalse(self.wtroot.exists() and list(self.wtroot.glob("*")))
+
+    def test_unresolved_var_does_not_abort_other_jobs(self):
+        payload = {"vars": {},
+                   "jobs": [{"pane": "w1:p1", "prompt": "bad {{missing}}"},
+                            {"pane": "w2:p1", "prompt": "good {{name}}"}]}
+        f = self.json_file("t13.json", payload)
+        r = self.fanout("submit", "--file", str(f), "--var", "name=ok")
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        recs = self.records()
+        self.assertEqual(recs[0]["status"], "error")
+        self.assertEqual(recs[1]["prompt"], "good ok")
+        self.assertEqual(len(self.all_prompt_texts()), 1)  # only the good job prompted
+
+    def test_malformed_cli_var_usage_error(self):
+        f = self.json_file("t14.json", [{"pane": "w1:p1", "prompt": "x"}])
+        r = self.fanout("submit", "--file", str(f), "--var", "novalue")
+        self.assertEqual(r.returncode, 2, r.stderr + r.stdout)
+        self.assertIn("--var", r.stderr)
+
+    def test_invalid_cli_var_name_usage_error(self):
+        f = self.json_file("t15.json", [{"pane": "w1:p1", "prompt": "x"}])
+        r = self.fanout("submit", "--file", str(f), "--var=1bad=v")
+        self.assertEqual(r.returncode, 2, r.stderr + r.stdout)
+
+    def test_malformed_toplevel_json_exit_2(self):
+        cases = [
+            {"vars": {"a": "b"}},                 # vars without jobs
+            {"jobs": "notarray"},                 # jobs not an array
+            {"vars": [], "jobs": []},             # vars not an object
+            42,                                    # not array/object
+        ]
+        for i, payload in enumerate(cases):
+            f = self.json_file(f"t16_{i}.json", payload)
+            r = self.fanout("submit", "--file", str(f))
+            self.assertEqual(r.returncode, 2, f"{payload}: {r.stderr}{r.stdout}")
+
+    def test_malformed_job_vars_exit_2(self):
+        f = self.json_file("t17.json",
+                           {"jobs": [{"pane": "w1:p1", "prompt": "x", "vars": []}]})
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 2, r.stderr + r.stdout)
+
+    def test_valid_object_form_no_vars(self):
+        f = self.json_file("t18.json",
+                           {"jobs": [{"pane": "w1:p1", "prompt": "plain"}]})
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_record()["prompt"], "plain")
+
+    def test_cli_defaults_stay_literal(self):
+        # CLI flag defaults (used when a JSON job omits the field) are literals
+        # and are never template-rendered, unlike JSON job fields.
+        f = self.json_file("t20.json",
+                           [{"pane": "w1:p1", "worktree": str(self.repo),
+                             "review_pane": "w9:p1", "prompt": "work"}])
+        r = self.fanout("submit", "--file", str(f),
+                        "--review-prompt", "literal {{worktree_path}}")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = [x for x in self.records() if x["kind"] == "worker"][-1]
+        self.assertEqual(rec["review_prompt"], "literal {{worktree_path}}")
+
+        f2 = self.json_file("t21.json",
+                            [{"worktree": str(self.repo), "spawn": "codex",
+                              "prompt": "x"}])
+        r2 = self.fanout("submit", "--file", str(f2),
+                         "--spawn-label", "lit-{{id}}")
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+        rec2 = [x for x in self.records() if x.get("spawned")][-1]
+        self.assertEqual(rec2["spawn_label"], "lit-{{id}}")
+        ws = [w for w in self.stub_state()["workspaces"]
+              if w["workspace_id"] == rec2["spawned_workspace_id"]][0]
+        self.assertEqual(ws["label"], "lit-{{id}}")
+
+    def test_reserved_brace_left_literal_when_not_a_placeholder(self):
+        # `{{ }}` and `{{1bad}}` do not match the placeholder grammar -> literal.
+        f = self.json_file("t19.json",
+                           [{"pane": "w1:p1", "prompt": "a{{ }}b{{1bad}}c{{x"}])
+        r = self.fanout("submit", "--file", str(f))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.last_record()["prompt"], "a{{ }}b{{1bad}}c{{x")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
