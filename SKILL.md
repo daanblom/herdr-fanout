@@ -19,6 +19,10 @@ Non-blocking prompt fan-out to Herdr workers. The tool lives in this skill:
 in this skill (read the relevant section before unusual flags; this skill
 holds the workflow and pitfalls only).
 
+Repo: github.com:daanblom/herdr-fanout (deploy key `~/.ssh/github_herdr_fanout_ed25519`
+in `core.sshCommand`); this skill directory is the repo root, commit and push
+changes after editing the script or docs.
+
 ## When to Use
 
 Use for: several coding jobs at once, per-job git worktree isolation,
