@@ -20,6 +20,8 @@ herdr-fanout submit --review-pane w9:p1 \
   --pane w1:p1 --prompt "Fix the failing tests"
 herdr-fanout submit --review-pane w9:p1 --review-prompt "Verify strictly; REVIEW: PASS or REVIEW: FAIL: <reason>" \
   --pane w1:p1 --prompt "Fix the failing tests"
+herdr-fanout submit --review-pane w9:p1 --max-fix-rounds 2 \
+  --pane w1:p1 --prompt "Fix the failing tests"   # auto-fix on REVIEW: FAIL (up to 2 rounds)
 
 # Or load jobs from a JSON file with optional per-job review fields:
 # [{"pane": "w1:p1", "prompt": "...", "cwd": "/path/to/dir",
@@ -536,6 +538,45 @@ Review fields stored on records: `kind`, `parent_id`, `review_pane`,
 `review_prompt`, `review_id`, `review_status` (`none`/`pending`/`working`/
 `passed`/`failed`/`evidence`/`attention`), `review_verdict`, `review_evidence`,
 `review_started_at`, `review_settled_at`.
+
+## Auto-fix rounds (`--max-fix-rounds`)
+
+By default a `REVIEW: FAIL` verdict settles the worker `needs` and waits for
+you. Pass `--max-fix-rounds N` on `submit` (or `"max_fix_rounds": N` per job in
+a JSON file; the CLI flag is the default for jobs that omit it) to let fan-out
+run up to N fix rounds automatically:
+
+1. When a review child settles `done` with an explicit `REVIEW: FAIL`, and the
+   worker has fix rounds left, fan-out re-prompts the **same worker pane** with
+   a fix prompt built from the verdict: the reviewer's reason, its evidence
+   excerpt, the worker's worktree path/branch when it has one, and "re-run the
+   tests, commit on the same branch, do not push". The worker record goes back
+   to `working` (`review_id=null`, `review_status=pending`, `activity_seen=false`).
+2. The next clean `done` starts a fresh review child (same `review_pane`) as
+   usual. PASS ⇒ `accepted`; FAIL with rounds left ⇒ another fix round; FAIL
+   with no rounds left ⇒ `needs` with reason `Review failed` and note
+   `max fix rounds reached (used/max); last review: <reason>`.
+3. If the fix prompt itself fails, the worker settles `needs` (or `error`)
+   with reason `Fix prompt failed` and `review_status=attention`; the loop stops.
+4. Only an explicit `REVIEW: FAIL` is auto-fixed. A missing verdict
+   (`review_status=evidence`) and reviewer attention (`needs`/`error`/timeout)
+   are never auto-fixed — they settle the worker as before.
+
+Notes:
+
+- The loop lives in the state machine, so it advances on `submit`, `status`
+  and `wait`. While a worker is in a fix round its status is `working`, so
+  `wait` keeps watching it and its new review child; the wait deadline is not
+  extended per round, so size `--timeout` for all rounds.
+- Workers without `--review-pane` are unaffected; `--max-fix-rounds` requires a
+  reviewer to do anything.
+- `0` (the default) disables auto-fix entirely; negative values are rejected.
+- Records gain `max_fix_rounds`, `fix_rounds_used`, and `fix_history` (one entry
+  per re-prompt: `round`, `review_id`, `verdict`, `reason`, `evidence`,
+  `prompted_at`). Earlier review children stay in state as settled records.
+- Mid-round reminders: if the worker blocks on an approval during a fix round,
+  the record settles `needs` exactly like the first round; answer the prompt in
+  the pane and `status`/`wait` revives it, then the loop continues.
 
 State is stored at `~/.local/state/herdr-fanout/state.json` (outside any git
 repo); set `HERDR_FANOUT_STATE` to override the path. Worktrees default under

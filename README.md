@@ -86,6 +86,9 @@ herdr-fanout worktree remove --id <job id> --close-workspace --delete-branch
   worktree, fresh agent started there, true filesystem isolation
 - Fresh-eyes reviewer children; worker becomes `accepted` only after a reviewer
   emits `REVIEW: PASS`
+- Auto-fix rounds (`--max-fix-rounds N`, JSON `max_fix_rounds`): on an explicit
+  `REVIEW: FAIL` the worker is re-prompted with the reviewer's findings and a
+  fresh review runs, up to N rounds, before it settles `needs`
 - Explicit `worktree list` / `merge` / `remove` helpers (never automatic)
 - Worktree repo root registered in Codex config so `agent start` does not stall
   on the folder-trust prompt

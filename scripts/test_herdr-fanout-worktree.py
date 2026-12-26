@@ -122,6 +122,12 @@ if argv and argv[0] == "agent":
             agent_obj.update(ov)
         out({"result": {"agent": agent_obj}})
     if sub == "prompt":
+        after = os.environ.get("HERDR_STUB_FAIL_PROMPT_AFTER")
+        if after is not None:
+            pane_prompts = len([p for p in state["prompts"] if p["pane_id"] == pane])
+            if pane_prompts >= int(after):
+                fail(os.environ.get("HERDR_STUB_FAIL_PROMPT_CODE", "agent_blocked"),
+                     "stub prompt failure")
         text = rest[1] if len(rest) > 1 else ""
         state["prompts"].append({"pane_id": pane, "text": text})
         save(state)
@@ -131,7 +137,16 @@ if argv and argv[0] == "agent":
         if "--source" in rest:
             source = rest[rest.index("--source") + 1]
         if source == "recent-unwrapped":
-            sys.stdout.write("REVIEW: PASS\\n")
+            rv = (state.get("read_override") or {}).get(pane)
+            if isinstance(rv, list):
+                text = rv.pop(0) if rv else "REVIEW: PASS\\n"
+                state["read_override"][pane] = rv
+                save(state)
+            elif isinstance(rv, str):
+                text = rv
+            else:
+                text = "REVIEW: PASS\\n"
+            sys.stdout.write(text)
         else:
             sys.stdout.write("stub screen\\n")
         sys.exit(0)
@@ -760,6 +775,169 @@ class AttentionReviveTests(Base):
         self.assertEqual(w["status"], "accepted")
         self.assertEqual(w["review_status"], "passed")
         self.assertEqual(w["review_verdict"], "PASS")
+
+
+class AutoFixTests(Base):
+    """Automatic fix rounds after a reviewer REVIEW: FAIL (--max-fix-rounds)."""
+
+    def set_review_outputs(self, pane, outputs):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("read_override", {})[pane] = list(outputs)
+        p.write_text(json.dumps(st))
+
+    def worker_prompts(self, pane="w1:p1"):
+        return [p for p in self.stub_state()["prompts"] if p["pane_id"] == pane]
+
+    def test_fail_round_then_pass(self):
+        self.set_review_outputs("w1:p2", [
+            "Inspecting...\n\nREVIEW: FAIL: missing docs and tests\n",
+            "Looks good\n\nREVIEW: PASS\n",
+        ])
+        r = self.fanout("submit", "--pane", "w1:p1", "--review-pane", "w1:p2",
+                        "--max-fix-rounds", "2", "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("kind") == "worker"][-1]
+        self.assertEqual(worker["max_fix_rounds"], 2)
+        self.assertEqual(worker["fix_rounds_used"], 1)
+        self.assertEqual(worker["status"], "working")
+        self.assertEqual(worker["review_status"], "pending")
+        self.assertIsNone(worker["review_id"])
+        self.assertEqual(worker["fix_history"][0]["round"], 1)
+        self.assertEqual(worker["fix_history"][0]["reason"], "missing docs and tests")
+
+        prompts = self.worker_prompts()
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("missing docs and tests", prompts[1]["text"])
+        self.assertIn("Reviewer feedback", prompts[1]["text"])
+        self.assertIn("do not modify any other checkout", prompts[1]["text"])
+
+        w = self.fanout("wait", "--id", worker["id"], "--timeout", "8000")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        row = self.record(worker["id"])
+        self.assertEqual(row["status"], "accepted")
+        self.assertEqual(row["review_status"], "passed")
+        self.assertEqual(row["review_verdict"], "PASS")
+        self.assertEqual(row["fix_rounds_used"], 1)
+        self.assertEqual(len(self.worker_prompts()), 2)
+        # a fresh review child was created for the fix round
+        reviews = [x for x in self.records() if x.get("kind") == "review"]
+        self.assertEqual(len(reviews), 2)
+
+    def test_max_fix_rounds_exhausted(self):
+        self.set_review_outputs("w1:p2", [
+            "REVIEW: FAIL: still broken\n",
+            "REVIEW: FAIL: still broken\n",
+        ])
+        r = self.fanout("submit", "--pane", "w1:p1", "--review-pane", "w1:p2",
+                        "--max-fix-rounds", "1", "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("kind") == "worker"][-1]
+        self.assertEqual(worker["fix_rounds_used"], 1)
+
+        w = self.fanout("wait", "--id", worker["id"], "--timeout", "8000")
+        self.assertEqual(w.returncode, 1, w.stderr + w.stdout)
+        row = self.record(worker["id"])
+        self.assertEqual(row["status"], "needs")
+        self.assertEqual(row["reason"], "Review failed")
+        self.assertEqual(row["review_status"], "failed")
+        self.assertEqual(row["fix_rounds_used"], 1)
+        self.assertIn("max fix rounds reached", row["note"])
+        self.assertEqual(len(self.worker_prompts()), 2)  # initial + one fix round
+
+    def test_no_auto_fix_by_default(self):
+        self.set_review_outputs("w1:p2", ["REVIEW: FAIL: nope\n"])
+        r = self.fanout("submit", "--pane", "w1:p1", "--review-pane", "w1:p2",
+                        "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("kind") == "worker"][-1]
+        row = self.record(worker["id"])
+        self.assertEqual(row["status"], "needs")
+        self.assertEqual(row["reason"], "Review failed")
+        self.assertEqual(row["review_status"], "failed")
+        self.assertEqual(row["fix_rounds_used"], 0)
+        self.assertEqual(row["fix_history"], [])
+        self.assertEqual(len(self.worker_prompts()), 1)
+
+    def test_missing_verdict_is_not_auto_fixed(self):
+        self.set_review_outputs("w1:p2", ["I forgot the verdict line\n"])
+        r = self.fanout("submit", "--pane", "w1:p1", "--review-pane", "w1:p2",
+                        "--max-fix-rounds", "2", "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("kind") == "worker"][-1]
+        row = self.record(worker["id"])
+        self.assertEqual(row["status"], "needs")
+        self.assertEqual(row["review_status"], "evidence")
+        self.assertEqual(row["fix_rounds_used"], 0)
+        self.assertEqual(len(self.worker_prompts()), 1)
+
+    def test_fix_prompt_failure_settles_with_attention(self):
+        self.set_review_outputs("w1:p2", ["REVIEW: FAIL: fix me\n"])
+        self.env["HERDR_STUB_FAIL_PROMPT_AFTER"] = "1"
+        r = self.fanout("submit", "--pane", "w1:p1", "--review-pane", "w1:p2",
+                        "--max-fix-rounds", "2", "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("kind") == "worker"][-1]
+        row = self.record(worker["id"])
+        self.assertEqual(row["status"], "needs")
+        self.assertEqual(row["reason"], "Fix prompt failed")
+        self.assertEqual(row["review_status"], "attention")
+        self.assertEqual(row["fix_rounds_used"], 0)
+        self.assertEqual(row["fix_history"], [])
+        self.assertIn("agent_blocked", row["evidence"])
+        self.assertEqual(len(self.worker_prompts()), 1)
+
+    def test_json_job_max_fix_rounds(self):
+        self.set_review_outputs("w1:p2", [
+            "REVIEW: FAIL: tweak it\n",
+            "REVIEW: PASS\n",
+        ])
+        jobs = self.tmp / "jobs.json"
+        jobs.write_text(json.dumps([
+            {"pane": "w1:p1", "review_pane": "w1:p2", "prompt": "work",
+             "max_fix_rounds": 1},
+        ]))
+        r = self.fanout("submit", "--file", str(jobs))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("kind") == "worker"][-1]
+        self.assertEqual(worker["max_fix_rounds"], 1)
+        self.assertEqual(worker["fix_rounds_used"], 1)
+        w = self.fanout("wait", "--id", worker["id"], "--timeout", "8000")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        self.assertEqual(self.record(worker["id"])["status"], "accepted")
+
+    def test_worktree_fix_prompt_names_path_and_branch(self):
+        self.set_review_outputs("w1:p2", [
+            "REVIEW: FAIL: add edge-case test\n",
+            "REVIEW: PASS\n",
+        ])
+        r = self.fanout("submit", "--worktree", str(self.repo), "--pane", "w1:p1",
+                        "--review-pane", "w1:p2", "--max-fix-rounds", "1",
+                        "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records()
+                  if x.get("worktree_path") and x.get("kind") == "worker"][-1]
+        self.assertEqual(worker["fix_rounds_used"], 1)
+        prompt = self.worker_prompts()[-1]["text"]
+        self.assertIn(worker["worktree_path"], prompt)
+        self.assertIn(worker["worktree_branch"], prompt)
+        w = self.fanout("wait", "--id", worker["id"], "--timeout", "8000")
+        self.assertEqual(w.returncode, 0, w.stderr + w.stdout)
+        self.assertEqual(self.record(worker["id"])["status"], "accepted")
+
+    def test_invalid_max_fix_rounds_rejected(self):
+        r = self.fanout("submit", "--pane", "w1:p1", "--prompt", "x",
+                        "--max-fix-rounds", "-1")
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertIn("max-fix-rounds", r.stderr)
+        jobs = self.tmp / "bad.json"
+        jobs.write_text(json.dumps([
+            {"pane": "w1:p1", "prompt": "x", "max_fix_rounds": True},
+        ]))
+        r = self.fanout("submit", "--file", str(jobs))
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertIn("max_fix_rounds", r.stderr)
 
 
 class SpawnReviewTests(Base):

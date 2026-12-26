@@ -3,6 +3,7 @@
 
 Usage:
   herdr-fanout submit [--force] [--review-pane PANE] [--review-prompt TEXT]
+                      [--max-fix-rounds N]
                       [--cwd PATH] [--worktree REPO] [--worktree-base REF]
                       [--spawn [--spawn-kind KIND] [--spawn-label LABEL]]
                       [--var NAME=VALUE ...]
@@ -20,8 +21,11 @@ Usage:
 Records are append-only: settled records are frozen and never refreshed from
 live pane state. State lives in ~/.local/state/herdr-fanout/state.json
 (HERDR_FANOUT_STATE overrides). All Herdr operations shell out to `herdr` CLI.
-No jq required, no eval, no shell. Never answers blocked agents, never re-sends
-a prompt automatically.
+No jq required, no eval, no shell. Never answers blocked agents, never sends
+input to a pane, and never blindly re-sends a prompt. With --max-fix-rounds N,
+a reviewer REVIEW: FAIL re-prompts the same worker once per round with a new
+prompt built from the reviewer's findings (up to N rounds) and runs a fresh
+review each time.
 
 Exit codes:
   0  success / clean settlement (done, idle, accepted)
@@ -1138,6 +1142,9 @@ def make_record(pane, prompt, kind="worker", parent_id=None,
         "review_evidence": "",
         "review_started_at": None,
         "review_settled_at": None,
+        "max_fix_rounds": 0,
+        "fix_rounds_used": 0,
+        "fix_history": [],
     }
 
 
@@ -1229,6 +1236,7 @@ def submit_one(job, stall_s):
         review_pane=job.get("review_pane"),
         review_prompt=job.get("review_prompt"),
     )
+    rec["max_fix_rounds"] = int(job.get("max_fix_rounds") or 0)
 
     if spawn:
         if job.get("pane"):
@@ -1399,6 +1407,91 @@ def start_review(parent, stall_s):
     return child, True
 
 
+def build_fix_prompt(parent, round_no, reason, evidence):
+    where = parent.get("worktree_path") or parent.get("cwd") or "the same working directory"
+    branch = parent.get("worktree_branch")
+    loc = f"in the git worktree at {where}" + (f" on branch {branch}" if branch else "")
+    detail = compact(evidence, 400) if evidence else "(no excerpt available)"
+    lines = [
+        f"An automated review returned REVIEW: FAIL"
+        + (f": {reason}" if reason else "."),
+        "",
+        "Reviewer feedback:",
+        detail,
+        "",
+        f"Fix these issues {loc}. Re-run the tests and commit the fix on the same branch "
+        f"(suggestion: \"fix: address review round {round_no}\"). Stay inside that "
+        "location, do not modify any other checkout, do not push. When done, stop.",
+    ]
+    return "\n".join(lines)
+
+
+def start_fix_round(parent, child, reason, evidence):
+    """Re-prompt the worker with the reviewer's findings for one auto-fix round.
+
+    Returns True when the fix prompt was accepted and the record is tracking
+    again (worker re-armed as `working`; the next clean `done` starts a fresh
+    review). Returns False when the prompt failed and the record settled with
+    attention instead.
+    """
+    max_rounds = int(parent.get("max_fix_rounds") or 0)
+    used = int(parent.get("fix_rounds_used") or 0)
+    round_no = used + 1
+    pane = parent.get("pane_id")
+    prompt = build_fix_prompt(parent, round_no, reason, evidence)
+    now = utcnow()
+
+    baseline, _code, _msg = agent_get(pane)
+    if baseline is not None:
+        parent["workspace"] = baseline.get("workspace_id") or parent.get("workspace")
+        parent["baseline_agent_status"] = baseline.get("agent_status")
+        parent["baseline_revision"] = baseline.get("revision")
+        parent["baseline_state_change_seq"] = baseline.get("state_change_seq")
+        parent["baseline_completion_seq"] = baseline.get("completion_seq")
+        parent["last_seen_at"] = now
+        parent["last_seen_agent_status"] = baseline.get("agent_status")
+        parent["last_seen_revision"] = baseline.get("revision")
+        parent["last_seen_state_change_seq"] = baseline.get("state_change_seq")
+        parent["last_seen_completion_seq"] = baseline.get("completion_seq")
+
+    ok, _payload, pcode, pmsg = herdr_call(["agent", "prompt", pane, prompt], timeout=15.0)
+    if not ok:
+        status = "needs" if pcode == "agent_blocked" else "error"
+        parent["status"] = status
+        parent["reason"] = "Fix prompt failed"
+        parent["evidence"] = compact(f"herdr agent prompt: {pcode}: {pmsg}", 200)
+        parent["result"] = compact(f"{status}: fix round {round_no} prompt failed: {pcode}", 200)
+        parent["note"] = "auto-fix could not prompt the worker"
+        parent["review_status"] = "attention"
+        return False
+
+    parent["fix_rounds_used"] = used + 1
+    parent.setdefault("fix_history", []).append({
+        "round": round_no,
+        "review_id": child.get("id") if child else None,
+        "verdict": "FAIL",
+        "reason": reason or "",
+        "evidence": evidence or "",
+        "prompted_at": now,
+    })
+    parent["status"] = "working"
+    parent["review_id"] = None
+    parent["review_status"] = "pending"
+    parent["review_verdict"] = None
+    parent["review_evidence"] = ""
+    parent["review_started_at"] = None
+    parent["review_settled_at"] = now
+    parent["reason"] = ""
+    parent["evidence"] = ""
+    parent["result"] = f"fix round {round_no}/{max_rounds} prompted; addressing review findings"
+    parent["note"] = compact(f"auto-fix round {round_no}/{max_rounds}: {reason or 'review FAIL'}", 300)
+    parent["activity_seen"] = False
+    parent["last_change_at"] = now
+    parent["last_observed_fp"] = None
+    parent["last_screen_fp"] = pane_screen_fp(pane)
+    return True
+
+
 def propagate_review(parent, child):
     """Propagate a settled review child to its reviewing parent once."""
     if parent.get("status") != "reviewing" or parent.get("review_id") != child["id"]:
@@ -1421,14 +1514,27 @@ def propagate_review(parent, child):
             parent["result"] = f"accepted (review passed by {pane})"
             parent["note"] = ""
         else:
-            parent["status"] = "needs"
-            parent["reason"] = "Review failed"
             parent["review_status"] = "evidence" if verdict == "MISSING" else "failed"
             parent["review_verdict"] = "FAIL"
             parent["evidence"] = evidence
+            max_rounds = int(parent.get("max_fix_rounds") or 0)
+            used = int(parent.get("fix_rounds_used") or 0)
+            if (verdict == "FAIL" and parent.get("kind", "worker") == "worker"
+                    and parent.get("review_pane") and used < max_rounds):
+                # start_fix_round either re-arms the worker (True) or has
+                # already settled the record with attention on prompt failure.
+                start_fix_round(parent, child, reason, evidence)
+                return
+            parent["status"] = "needs"
+            parent["reason"] = "Review failed"
             parent["result"] = "needs: Review failed; NOT answered"
-            parent["note"] = ("no REVIEW verdict in reviewer output" if verdict == "MISSING"
-                              else f"reviewer reason: {reason}" if reason else "reviewer returned FAIL")
+            if verdict == "FAIL" and max_rounds and used >= max_rounds:
+                parent["note"] = compact(
+                    f"max fix rounds reached ({used}/{max_rounds}); last review: "
+                    f"{reason or 'FAIL'}", 300)
+            else:
+                parent["note"] = ("no REVIEW verdict in reviewer output" if verdict == "MISSING"
+                                  else f"reviewer reason: {reason}" if reason else "reviewer returned FAIL")
         return
 
     # Reviewer child settled with attention/failure/timeout: mirror to parent.
@@ -1485,7 +1591,8 @@ def _render_field(raw, var_map):
 def job_from_json_item(item, file_path, file_vars, cli_vars,
                        default_review_pane, default_review_prompt,
                        default_cwd, default_worktree, default_worktree_base,
-                       default_spawn, default_spawn_kind, default_spawn_label):
+                       default_spawn, default_spawn_kind, default_spawn_label,
+                       default_max_fix_rounds=0):
     """Build one templated job from a JSON object.
 
     Config fields (pane, review_pane, cwd, worktree, worktree_base, spawn kind)
@@ -1580,6 +1687,15 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
     raw_label = item.get("spawn_label", _MISSING)
     spawn_label = default_spawn_label if raw_label is _MISSING else raw_label
 
+    raw_mfr = item.get("max_fix_rounds", _MISSING)
+    if raw_mfr is _MISSING:
+        max_fix_rounds = default_max_fix_rounds
+    else:
+        if isinstance(raw_mfr, bool) or not isinstance(raw_mfr, int) or raw_mfr < 0:
+            raise ValueError(
+                f"{file_path}: job 'max_fix_rounds' must be an integer >= 0")
+        max_fix_rounds = raw_mfr
+
     # Only values that came from the JSON job are template-rendered; a value that
     # fell back to a CLI flag default stays literal (CLI text is never templated).
     job = {
@@ -1593,6 +1709,7 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
         "spawn": spawn,
         "spawn_kind": spawn_kind,
         "spawn_label": spawn_label,
+        "max_fix_rounds": max_fix_rounds,
         "templated": True,
         "var_map": var_map,
         "render_prompt": True,
@@ -1614,7 +1731,8 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
 
 def read_file_jobs(file_path, cli_vars, default_review_pane, default_review_prompt,
                    default_cwd, default_worktree, default_worktree_base,
-                   default_spawn, default_spawn_kind, default_spawn_label):
+                   default_spawn, default_spawn_kind, default_spawn_label,
+                   default_max_fix_rounds=0):
     """Load and build jobs from one --file (array or {"vars", "jobs"} object)."""
     with open(file_path, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
@@ -1643,7 +1761,8 @@ def read_file_jobs(file_path, cli_vars, default_review_pane, default_review_prom
                          "worktree_base": default_worktree_base,
                          "spawn": bool(default_spawn),
                          "spawn_kind": default_spawn_kind,
-                         "spawn_label": default_spawn_label})
+                         "spawn_label": default_spawn_label,
+                         "max_fix_rounds": default_max_fix_rounds})
         return jobs
     else:
         raise UsageError(
@@ -1653,13 +1772,15 @@ def read_file_jobs(file_path, cli_vars, default_review_pane, default_review_prom
     return [job_from_json_item(
         item, file_path, file_vars, cli_vars, default_review_pane, default_review_prompt,
         default_cwd, default_worktree, default_worktree_base,
-        default_spawn, default_spawn_kind, default_spawn_label) for item in items]
+        default_spawn, default_spawn_kind, default_spawn_label,
+        default_max_fix_rounds) for item in items]
 
 
 def collect_pair_jobs(events, files, default_review_pane=None, default_review_prompt=None,
                       default_cwd=None, default_worktree=None,
                       default_worktree_base=None, default_spawn=False,
-                      default_spawn_kind=None, default_spawn_label=None, cli_vars=None):
+                      default_spawn_kind=None, default_spawn_label=None, cli_vars=None,
+                      default_max_fix_rounds=0):
     jobs = []
     if events:
         if default_spawn:
@@ -1678,7 +1799,8 @@ def collect_pair_jobs(events, files, default_review_pane=None, default_review_pr
                              "worktree_base": default_worktree_base,
                              "spawn": True,
                              "spawn_kind": default_spawn_kind,
-                             "spawn_label": default_spawn_label})
+                             "spawn_label": default_spawn_label,
+                             "max_fix_rounds": default_max_fix_rounds})
         else:
             if len(events) % 2 != 0:
                 raise ValueError("each --pane must be paired with exactly one --prompt")
@@ -1694,13 +1816,15 @@ def collect_pair_jobs(events, files, default_review_pane=None, default_review_pr
                              "cwd": default_cwd,
                              "worktree": default_worktree,
                              "worktree_base": default_worktree_base,
-                             "spawn": False, "spawn_kind": None, "spawn_label": None})
+                             "spawn": False, "spawn_kind": None, "spawn_label": None,
+                             "max_fix_rounds": default_max_fix_rounds})
 
     for file_path in files:
         jobs.extend(read_file_jobs(
             file_path, cli_vars or {}, default_review_pane, default_review_prompt,
             default_cwd, default_worktree, default_worktree_base,
-            default_spawn, default_spawn_kind, default_spawn_label))
+            default_spawn, default_spawn_kind, default_spawn_label,
+            default_max_fix_rounds))
     return jobs
 
 
@@ -1708,6 +1832,8 @@ def cmd_submit(args):
     try:
         if args.spawn and not (args.spawn_kind and args.spawn_kind.strip()):
             raise ValueError("--spawn requires a non-empty --spawn-kind")
+        if args.max_fix_rounds < 0:
+            raise ValueError("--max-fix-rounds must be >= 0")
         cli_vars = parse_cli_vars(args.var)
         default_rpane = validate_pane(args.review_pane) if args.review_pane else None
         default_rprompt = (validate_prompt(args.review_prompt)
@@ -1716,7 +1842,7 @@ def cmd_submit(args):
                                  default_rpane, default_rprompt,
                                  args.cwd, args.worktree, args.worktree_base,
                                  args.spawn, args.spawn_kind, args.spawn_label,
-                                 cli_vars)
+                                 cli_vars, args.max_fix_rounds)
     except UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -2484,6 +2610,10 @@ def build_parser():
                                "e.g. codex/opencode/hermes)")
     p_submit.add_argument("--spawn-label", metavar="LABEL",
                           help="spawned workspace label (default fanout-<id>)")
+    p_submit.add_argument("--max-fix-rounds", type=int, default=0, metavar="N",
+                          help="auto-fix rounds after a reviewer REVIEW: FAIL (default 0: no "
+                               "automatic re-prompt); each round re-prompts the worker with the "
+                               "reviewer's findings and runs a fresh review")
     p_submit.add_argument("--stall-seconds", type=float, default=None,
                           help="seconds without state change before stalled (default 300)")
     p_submit.set_defaults(func=cmd_submit)

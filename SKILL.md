@@ -1,7 +1,7 @@
 ---
 name: herdr-fanout
 description: "Use when fanning out prompts to Herdr panes or agents."
-version: 1.0.0
+version: 1.1.0
 author: Hermes Agent
 license: MIT
 metadata:
@@ -60,6 +60,13 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
    - `status`/`wait` only see live agent state; a finished worker stays `done`
      even if its review could not start (review_status reports the reason).
 5. Review children settle into the parent: PASS -> `accepted`, FAIL -> `needs`.
+   To let fan-out re-prompt the worker with the reviewer's findings and run a
+   fresh review automatically, pass `--max-fix-rounds N` on `submit` (JSON
+   `max_fix_rounds`). Each round re-prompts the same worker pane with the
+   review evidence and starts a new review child on the next clean `done`; when
+   the N rounds are used up the record settles `needs` with `max fix rounds
+   reached`. A MISSING verdict (`review_status=evidence`) is never auto-fixed —
+   only an explicit `REVIEW: FAIL`.
 6. Integrate only explicitly: `worktree merge --id ID` (one branch at a time,
    re-run build/tests after each), then
    `worktree remove --id ID --close-workspace --delete-branch`. Never merges
