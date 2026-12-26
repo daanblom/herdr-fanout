@@ -42,7 +42,7 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
    - `needs` = agent blocked on an approval/question prompt. Inspect the pane
      (`herdr agent read <pane> --source visible --lines 30`), verify the
      command is safe/intended, then answer it in the pane yourself (e.g.
-     `herdr agent send-keys <pane> y`) — Daan wants these handled without
+     `herdr agent send-keys <pane> y`) — the user wants these handled without
      asking him. Routine work inside the job's own worktree/venv/git (pip
      install into its venv, pytest, file writes, add/commit on its branch,
      network fetches the task needs) qualifies. Escalate to the user only for
