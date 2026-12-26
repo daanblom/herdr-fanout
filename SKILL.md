@@ -41,8 +41,14 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
 4. Babysit: `wait --timeout N --poll-ms 5000`, then `status [--id]`.
    - `needs` = agent blocked on an approval/question prompt. Inspect the pane
      (`herdr agent read <pane> --source visible --lines 30`), verify the
-     command is safe/intended, then answer it in the pane (e.g.
-     `herdr agent send-keys <pane> y`). The herdr-fanout tool itself never
+     command is safe/intended, then answer it in the pane yourself (e.g.
+     `herdr agent send-keys <pane> y`) — Daan wants these handled without
+     asking him. Routine work inside the job's own worktree/venv/git (pip
+     install into its venv, pytest, file writes, add/commit on its branch,
+     network fetches the task needs) qualifies. Escalate to the user only for
+     destructive or out-of-scope commands (rm -rf outside the worktree, force
+     pushes, touching other repos, credentials, installing system packages).
+     The herdr-fanout tool itself never
      answers; answering is a deliberate step by the orchestrating agent (or
      the human) and the record only reflects it after the pane moves on.
    - After answering, just run `wait` or `status` again: `needs` records are
