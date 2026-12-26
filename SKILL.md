@@ -64,6 +64,18 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
   workspaces take new `wN` ids, so never reuse a workspace-style id for a
   reviewer. Distinct reviewer panes per job: duplicate reviewer panes in one
   submit are refused.
+- **Codex can flash `idle` right after a prompt** (during its startup/think
+  phase too), so `submit`'s 5s verification may see activity then `idle`, settle
+  the worker `done`, and fire the reviewer while the worktree is still empty.
+  Symptom: review fails "worktree is empty" seconds after submit while the
+  codex pane is still working. Do not trust a `done` settlement seconds after
+  submit for a non-trivial task: check the pane (`agent get`) and the worktree
+  (`git log`, files); once codex actually finishes, `status` revives the record
+  but does **not** launch another review (review_status stays `failed`) —
+  submit a fresh review-only job on the reviewer pane with the final commit
+  hash. Codex in a spawn worktree also prompts approval for `.venv/bin/pip
+  install` (network) and for `git add/commit`; inspect and answer those in the
+  pane.
 - Reviewer panes must actually exist and hold an agent when the review starts.
   `agent_not_found` means the pane vanished (closed pane/session), not a fanout
   bug; recreate the reviewer (prefer a workspace or a pane outside the user's
