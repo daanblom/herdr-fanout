@@ -42,7 +42,9 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
    - `needs` = agent blocked on an approval/question prompt. Inspect the pane
      (`herdr agent read <pane> --source visible --lines 30`), verify the
      command is safe/intended, then answer it in the pane (e.g.
-     `herdr agent send-keys <pane> y`). Fan-out itself never answers.
+     `herdr agent send-keys <pane> y`). The herdr-fanout tool itself never
+     answers; answering is a deliberate step by the orchestrating agent (or
+     the human) and the record only reflects it after the pane moves on.
    - After answering, just run `wait` or `status` again: `needs` records are
      re-checked and resume when the live agent moved on. No state surgery.
      Resume triggers on the live pane no longer being `blocked` at the same
