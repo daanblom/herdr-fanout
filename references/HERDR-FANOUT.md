@@ -61,6 +61,7 @@ herdr-fanout status --stall-seconds 120
 herdr-fanout wait --timeout 120000 --poll-ms 1500
 herdr-fanout wait --any --timeout 30000 --json
 herdr-fanout wait --id f1a2b3c4          # primary: one job id only
+herdr-fanout wait --stall-seconds 120    # override the 300s stall threshold
 
 # Inspect or prune local tracker state
 herdr-fanout list
@@ -455,7 +456,12 @@ first selected, and on every wait poll). If the live agent still reports
 as when it stopped, the record stays frozen. If the human answered the prompt and
 the agent moved on (status/revision/sequence changed, or it is no longer
 blocked), the record is re-armed and tracked again — so the rest of the turn,
-its review, and the verdict are kept rather than lost. A revived review child
+its review, and the verdict are kept rather than lost. The resume condition is
+purely "the live agent is no longer `blocked` at the same fingerprint": that
+happens when the human answers the prompt, but also if the prompt is denied or
+dismissed in the pane, times out on the agent side, or Herdr reclassifies the
+pane (for example as `idle`/`unknown`). It never means fan-out answered the
+prompt itself. A revived review child
 also puts its attention-stalled parent back into `reviewing` so the verdict can
 still propagate. Nothing is ever answered or re-sent by fan-out itself.
 `status` calls `herdr agent get` only for active non-`reviewing` records;

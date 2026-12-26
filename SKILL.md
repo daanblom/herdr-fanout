@@ -45,6 +45,10 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
      `herdr agent send-keys <pane> y`). Fan-out itself never answers.
    - After answering, just run `wait` or `status` again: `needs` records are
      re-checked and resume when the live agent moved on. No state surgery.
+     Resume triggers on the live pane no longer being `blocked` at the same
+     fingerprint — normally because you answered, but also if the prompt was
+     denied/dismissed or closed on the agent side; fan-out itself still sends
+     no input.
    - `status`/`wait` only see live agent state; a finished worker stays `done`
      even if its review could not start (review_status reports the reason).
 5. Review children settle into the parent: PASS -> `accepted`, FAIL -> `needs`.
