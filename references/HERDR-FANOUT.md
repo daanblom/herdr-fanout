@@ -2,7 +2,7 @@
 
 ## Usage
 
-`herdr-fanout` lives at `~/.hermes/skills/herdr-fanout/scripts/herdr-fanout`
+`herdr-fanout` lives at `~/.hermes/profiles/herdr-orch/skills/herdr-fanout/scripts/herdr-fanout`
 (symlinked as `~/.local/bin/herdr-fanout`). It submits prompts to multiple Herdr panes concurrently without waiting,
 then lets an orchestrating agent poll for completion later. It shells out to the
 `herdr` CLI for every operation, uses `/usr/bin/python3` stdlib only (it does
@@ -612,5 +612,5 @@ Run from the skill's scripts directory (stub `herdr`, temporary real git repos,
 no live agents):
 
 ```sh
-/usr/bin/python3 ~/.hermes/skills/herdr-fanout/scripts/test_herdr-fanout-worktree.py
+/usr/bin/python3 ~/.hermes/profiles/herdr-orch/skills/herdr-fanout/scripts/test_herdr-fanout-worktree.py
 ```
