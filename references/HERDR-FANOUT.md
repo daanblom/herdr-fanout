@@ -447,7 +447,10 @@ defaults, `--var` overrides them, and per-job `vars` override everything.
 Records are **append-only** with stable short job ids (`fXXXXXXXX`). `submit`
 refuses (exit 1, clear message) if a worker or reviewer pane already has an
 active/unsettled record, or appears twice in the same batch, unless `--force` is
-passed.
+passed. The duplicate-active guard, the prompt I/O and the record append all run
+inside one advisory state lock, so concurrent `submit` invocations targeting the
+same pane are serialized: the second process sees the first record and refuses
+instead of both sending a prompt.
 
 Active statuses: `submitted_unverified`, `working`, `reviewing`.
 Settled statuses (frozen, never overwritten from live pane state):

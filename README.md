@@ -94,7 +94,9 @@ herdr-fanout worktree remove --id <job id> --close-workspace --delete-branch
   on the folder-trust prompt
 - Active-only refresh with frozen settled records; `needs` records re-checked and
   resumed after a prompt is answered
-- Append-only JSON state at `~/.local/state/herdr-fanout/state.json`
+- Append-only JSON state at `~/.local/state/herdr-fanout/state.json`; the
+  duplicate-active guard, prompt I/O and append share one advisory lock, so
+  concurrent `submit` calls cannot both send to the same pane
 
 ## Layout
 
