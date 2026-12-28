@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for `herdr-fanout worktree list/remove/merge`.
+"""Tests for the `herdr-fanout` CLI (submit/status/wait/clean and worktrees).
 
 Uses a stub `herdr` executable (no live agents, never prompts a real pane) and
 temporary real git repositories under /tmp. Run:
@@ -7,6 +7,7 @@ temporary real git repositories under /tmp. Run:
     python3 test_herdr-fanout-worktree.py
 """
 
+import datetime
 import json
 import os
 import shutil
@@ -23,9 +24,17 @@ SCRIPT = Path(__file__).resolve().parent / "herdr-fanout"
 # an agent to "done" once it has been prompted, so `submit` settles and reviews
 # start. Failure injection is available through HERDR_STUB_FAIL_* env vars.
 STUB = '''#!/usr/bin/env python3
-import json, os, sys, time
+import fcntl, json, os, sys, time
 
 STATE_PATH = os.environ.get("HERDR_STUB_STATE")
+_LOCK = None
+
+def lock_state():
+    """Serialize concurrent stub invocations so they cannot corrupt the state."""
+    global _LOCK
+    if STATE_PATH:
+        _LOCK = open(STATE_PATH + ".lock", "a+")
+        fcntl.flock(_LOCK.fileno(), fcntl.LOCK_EX)
 
 def load():
     if STATE_PATH and os.path.exists(STATE_PATH):
@@ -38,8 +47,10 @@ def load():
 
 def save(state):
     if STATE_PATH:
-        with open(STATE_PATH, "w") as fh:
+        tmp = "%s.tmp-%d" % (STATE_PATH, os.getpid())
+        with open(tmp, "w") as fh:
             json.dump(state, fh)
+        os.replace(tmp, STATE_PATH)
 
 def out(obj):
     sys.stdout.write(json.dumps(obj))
@@ -56,6 +67,7 @@ def take(argv, flag):
     return None, argv
 
 argv = sys.argv[1:]
+lock_state()
 state = load()
 
 if argv and argv[0] == "workspace":
@@ -1072,6 +1084,292 @@ class ConcurrentSubmitTests(Base):
         r2 = self.fanout("submit", "--pane", "w1:p1", "--prompt", "second")
         self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
         self.assertEqual(len(self.records()), 2)
+
+
+class StubOverrides(Base):
+    """Shared helpers for stub agent overrides and direct state edits.
+
+    Not a test case itself (no test_* methods); the three suites below extend it.
+    """
+
+    def set_agent_override(self, pane, **kw):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("agents_override", {})[pane] = kw
+        p.write_text(json.dumps(st))
+
+    def keep_working(self, pane, revision=2, state_change_seq=2):
+        """Pin a pane to a flat, non-settling `working` fingerprint."""
+        self.set_agent_override(pane, agent_status="working",
+                                revision=revision, state_change_seq=state_change_seq)
+
+    def edit_records(self, fn):
+        s = json.loads(self.state.read_text())
+        fn(s)
+        self.state.write_text(json.dumps(s))
+
+    def set_record(self, rid, **kw):
+        def fn(s):
+            next(r for r in s["records"] if r["id"] == rid).update(kw)
+        self.edit_records(fn)
+
+    def _age(self, rid, field, seconds):
+        ts = (datetime.datetime.now(datetime.timezone.utc)
+              - datetime.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+        self.set_record(rid, **{field: ts})
+
+    def age_last_change(self, rid, seconds):
+        self._age(rid, "last_change_at", seconds)
+
+    def age_last_seen(self, rid, seconds):
+        self._age(rid, "last_seen_at", seconds)
+
+    def submit_ok(self, *args):
+        r = self.fanout("submit", *args)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r
+
+    def by_pane(self, pane):
+        return next(r for r in self.records() if r["pane_id"] == pane)
+
+
+class WaitTests(StubOverrides):
+    """`wait` filters, --any, --json and the timeout exit path (exit 3)."""
+
+    def test_no_outstanding_records_returns_immediately(self):
+        r = self.fanout("wait", "--timeout", "5000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no outstanding records to wait for", r.stdout)
+
+    def test_no_outstanding_records_json_is_empty_list(self):
+        r = self.fanout("wait", "--json", "--timeout", "5000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), [])
+        self.assertNotIn("waiting on", r.stdout)
+
+    def test_settled_id_is_reported_and_not_waited_on(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        self.assertEqual(self.record(rid)["status"], "done")
+        r = self.fanout("wait", "--id", rid, "--timeout", "5000")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("already settled", r.stdout)
+
+    def test_unknown_id_exits_attention(self):
+        r = self.fanout("wait", "--id", "fnope0000", "--timeout", "5000")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not found", r.stderr)
+
+    def test_timeout_marks_record_and_exits_3(self):
+        self.keep_working("w1:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        self.assertEqual(self.record(rid)["status"], "working")
+        r = self.fanout("wait", "--id", rid, "--timeout", "400",
+                        "--poll-ms", "100", "--stall-seconds", "3600")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "timeout")
+        self.assertEqual(rec["reason"], "Timed out")
+        self.assertEqual(rec["result"], "wait timed out after 400ms")
+        self.assertIn("waiting on 1 record(s), timeout 400ms, poll 100ms, "
+                      "stall 3600s, mode=all", r.stdout)
+
+    def test_wait_json_prints_records_without_preamble(self):
+        self.keep_working("w1:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        r = self.fanout("wait", "--id", rid, "--json", "--timeout", "400",
+                        "--poll-ms", "100", "--stall-seconds", "3600")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        self.assertNotIn("waiting on", r.stdout)
+        rows = json.loads(r.stdout)
+        self.assertEqual([x["id"] for x in rows], [rid])
+        self.assertEqual(rows[0]["status"], "timeout")
+
+    def test_any_returns_on_first_settlement_and_leaves_the_rest(self):
+        self.keep_working("w1:p1")
+        self.keep_working("w2:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "slow",
+                       "--pane", "w2:p1", "--prompt", "quick")
+        slow, quick = self.by_pane("w1:p1"), self.by_pane("w2:p1")
+        # w2 settles on the first poll; w1 is still pinned at `working`.
+        self.set_agent_override("w2:p1", agent_status="done",
+                                revision=9, state_change_seq=9)
+        r = self.fanout("wait", "--any", "--timeout", "8000", "--poll-ms", "100")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn(f"first settled: {quick['id']} w2:p1 done", r.stdout)
+        self.assertIn("mode=any", r.stdout)
+        self.assertEqual(self.record(slow["id"])["status"], "working")
+        self.assertEqual(self.record(quick["id"])["status"], "done")
+
+    def test_pane_filter_ignores_other_panes(self):
+        self.keep_working("w1:p1")
+        self.keep_working("w2:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "one",
+                       "--pane", "w2:p1", "--prompt", "two")
+        r = self.fanout("wait", "--pane", "w2:p1", "--timeout", "400",
+                        "--poll-ms", "100", "--stall-seconds", "3600")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        self.assertIn("waiting on 1 record(s)", r.stdout)
+        self.assertEqual(self.record(self.by_pane("w2:p1")["id"])["status"], "timeout")
+        self.assertEqual(self.record(self.by_pane("w1:p1")["id"])["status"], "working")
+
+    def test_pane_filter_with_only_settled_records_settles_clean(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        r = self.fanout("wait", "--pane", "w1:p1", "--timeout", "5000")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("no outstanding records to wait for", r.stdout)
+
+
+class StatusTests(StubOverrides):
+    """`status` record selection, active-only refresh and stall detection."""
+
+    def test_json_lists_all_selected_records(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "a",
+                       "--pane", "w2:p1", "--prompt", "b")
+        r = self.fanout("status", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(r.stdout)
+        self.assertEqual(sorted(x["id"] for x in rows),
+                         sorted(x["id"] for x in self.records()))
+        self.assertEqual({x["pane_id"] for x in rows}, {"w1:p1", "w2:p1"})
+
+    def test_pane_filter_limits_output(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "a",
+                       "--pane", "w2:p1", "--prompt", "b")
+        r = self.fanout("status", "--pane", "w2:p1", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([x["pane_id"] for x in json.loads(r.stdout)], ["w2:p1"])
+        # The other pane's record is untouched and not printed.
+        w1 = self.by_pane("w1:p1")
+        self.assertNotIn(w1["id"], r.stdout)
+
+    def test_refreshes_active_record_from_pane(self):
+        self.keep_working("w1:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        self.assertEqual(self.record(rid)["status"], "working")
+        self.set_agent_override("w1:p1", agent_status="done",
+                                revision=9, state_change_seq=9)
+        r = self.fanout("status", "--id", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "done")
+        self.assertEqual(rec["last_seen_revision"], 9)
+
+    def test_leaves_settled_record_frozen(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        self.assertEqual(self.record(rid)["status"], "done")
+        seen_before = self.record(rid)["last_seen_revision"]
+        # A settled row must not be re-derived from live pane state.
+        self.set_agent_override("w1:p1", agent_status="working",
+                                revision=42, state_change_seq=42)
+        r = self.fanout("status", "--id", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "done")
+        self.assertEqual(rec["last_seen_revision"], seen_before)
+
+    def test_stall_seconds_marks_stalled(self):
+        self.keep_working("w1:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        self.assertEqual(self.record(rid)["status"], "working")
+        self.assertIn("last_screen_fp", self.record(rid))
+        self.age_last_change(rid, 7200)
+        r = self.fanout("status", "--id", rid, "--stall-seconds", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "stalled")
+        self.assertEqual(rec["reason"], "No activity for 1s")
+        self.assertIn("state_change_seq=2", rec["evidence"])
+
+    def test_screen_change_resets_the_stall_timer(self):
+        self.keep_working("w1:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        # Force the stored screen fingerprint to differ from the live pane.
+        self.set_record(rid, last_screen_fp="stale-fingerprint")
+        self.age_last_change(rid, 7200)
+        r = self.fanout("status", "--id", rid, "--stall-seconds", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = self.record(rid)
+        self.assertEqual(rec["status"], "working")  # not stalled
+        self.assertEqual(rec["result"], "working (screen activity observed)")
+        self.assertNotEqual(rec["last_screen_fp"], "stale-fingerprint")
+
+
+class CleanTests(StubOverrides):
+    """`clean` prunes settled records only, by age or wholesale."""
+
+    def test_all_prunes_settled_and_keeps_active(self):
+        self.keep_working("w2:p1")
+        self.submit_ok("--pane", "w1:p1", "--prompt", "done work",
+                       "--pane", "w2:p1", "--prompt", "live work")
+        settled, active = self.by_pane("w1:p1"), self.by_pane("w2:p1")
+        self.assertEqual(settled["status"], "done")
+        self.assertIn(active["status"], ("working", "submitted_unverified"))
+        r = self.fanout("clean", "--all")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed 1, kept 1", r.stdout)
+        self.assertEqual([x["id"] for x in self.records()], [active["id"]])
+
+    def test_hours_keeps_recent_and_prunes_old(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        r = self.fanout("clean", "--hours", "24")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed 0, kept 1", r.stdout)
+        self.assertEqual([x["id"] for x in self.records()], [rid])
+        self.age_last_seen(rid, 48 * 3600)
+        r = self.fanout("clean", "--hours", "24")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed 1, kept 0", r.stdout)
+        self.assertEqual(self.records(), [])
+
+    def test_settled_record_without_timestamp_is_pruned(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        self.set_record(rid, last_seen_at=None, submitted_at=None)
+        r = self.fanout("clean", "--hours", "24")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed 1, kept 0", r.stdout)
+
+    def test_json_reports_removed_ids(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "x")
+        rid = self.records()[-1]["id"]
+        r = self.fanout("clean", "--all", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout),
+                         {"removed": 1, "kept": 0, "removed_ids": [rid]})
+        self.assertEqual(self.records(), [])
+
+
+class SubmitTests(StubOverrides):
+    """Submit-time prompt/record shaping that other suites only touch in passing."""
+
+    def test_cwd_prefixes_the_effective_prompt(self):
+        workdir = self.tmp / "workdir"
+        workdir.mkdir()
+        self.submit_ok("--cwd", str(workdir), "--pane", "w1:p1", "--prompt", "inspect")
+        rec = self.records()[-1]
+        self.assertEqual(rec["cwd"], str(workdir))
+        self.assertEqual(rec["effective_prompt"], f"Work in {workdir}\n\ninspect")
+        self.assertEqual(rec["prompt"], "inspect")
+
+    def test_verification_timeout_records_submitted_unverified(self):
+        # Idle with no revision/seq movement is not accepted as completion.
+        self.set_agent_override("w1:p1", agent_status="idle",
+                                revision=2, state_change_seq=2)
+        r = self.fanout("submit", "--pane", "w1:p1", "--prompt", "x")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rec = self.records()[-1]
+        self.assertEqual(rec["status"], "submitted_unverified")
+        self.assertEqual(rec["result"],
+                         "prompt accepted; no working/state change within 5s")
 
 
 class TemplateTests(Base):
