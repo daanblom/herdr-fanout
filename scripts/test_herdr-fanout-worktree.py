@@ -23,7 +23,7 @@ SCRIPT = Path(__file__).resolve().parent / "herdr-fanout"
 # an agent to "done" once it has been prompted, so `submit` settles and reviews
 # start. Failure injection is available through HERDR_STUB_FAIL_* env vars.
 STUB = '''#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 
 STATE_PATH = os.environ.get("HERDR_STUB_STATE")
 
@@ -122,6 +122,9 @@ if argv and argv[0] == "agent":
             agent_obj.update(ov)
         out({"result": {"agent": agent_obj}})
     if sub == "prompt":
+        delay = float(os.environ.get("HERDR_STUB_PROMPT_DELAY") or 0)
+        if delay:
+            time.sleep(delay)
         after = os.environ.get("HERDR_STUB_FAIL_PROMPT_AFTER")
         if after is not None:
             pane_prompts = len([p for p in state["prompts"] if p["pane_id"] == pane])
@@ -980,6 +983,95 @@ class SpawnReviewTests(Base):
         self.assertEqual(row["spawned_workspace_id"], worker["spawned_workspace_id"])
         self.assertEqual(row["spawned_pane_id"], worker["spawned_pane_id"])
         self.assertTrue(row["spawned"])
+
+
+class ConcurrentSubmitTests(Base):
+    """Duplicate-pane guard must hold across concurrent submits."""
+
+    def submit_proc(self, args, env=None):
+        e = dict(self.env)
+        if env:
+            e.update(env)
+        return subprocess.Popen(
+            [sys.executable, str(SCRIPT), *args],
+            env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def set_agent_override(self, pane, **kw):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("agents_override", {})[pane] = kw
+        p.write_text(json.dumps(st))
+
+    def finish(self, proc):
+        out, err = proc.communicate(timeout=30)
+        return proc.returncode, out, err
+
+    def test_concurrent_submits_same_pane_yield_one_refusal(self):
+        # Keep the accepted record active so the second submit's guard sees it.
+        self.set_agent_override("w1:p1", agent_status="working",
+                                revision=2, state_change_seq=2)
+        env = {"HERDR_STUB_PROMPT_DELAY": "1.0"}
+        p1 = self.submit_proc(
+            ["submit", "--pane", "w1:p1", "--prompt", "first"], env)
+        p2 = self.submit_proc(
+            ["submit", "--pane", "w1:p1", "--prompt", "second"], env)
+        results = [self.finish(p1), self.finish(p2)]
+        self.assertEqual(sorted(r[0] for r in results), [0, 1], results)
+        refused = [r for r in results if r[0] == 1][0]
+        self.assertIn("already has active record", refused[2])
+        self.assertEqual(
+            len([r for r in self.records() if r["pane_id"] == "w1:p1"]), 1)
+        self.assertEqual(
+            len([p for p in self.stub_state().get("prompts", [])
+                 if p["pane_id"] == "w1:p1"]), 1)
+
+    def test_concurrent_json_and_cli_submit_same_pane_yield_one_refusal(self):
+        self.set_agent_override("w1:p1", agent_status="working",
+                                revision=2, state_change_seq=2)
+        jobs = self.tmp / "jobs.json"
+        jobs.write_text(json.dumps(
+            [{"pane": "w1:p1", "prompt": "from file"}]))
+        env = {"HERDR_STUB_PROMPT_DELAY": "0.8"}
+        p1 = self.submit_proc(["submit", "--file", str(jobs)], env)
+        p2 = self.submit_proc(
+            ["submit", "--pane", "w1:p1", "--prompt", "from cli"], env)
+        results = [self.finish(p1), self.finish(p2)]
+        self.assertEqual(sorted(r[0] for r in results), [0, 1], results)
+        self.assertEqual(len(self.records()), 1)
+
+    def test_concurrent_submits_different_panes_both_accepted(self):
+        env = {"HERDR_STUB_PROMPT_DELAY": "0.4"}
+        p1 = self.submit_proc(
+            ["submit", "--pane", "w1:p1", "--prompt", "one"], env)
+        p2 = self.submit_proc(
+            ["submit", "--pane", "w2:p1", "--prompt", "two"], env)
+        results = [self.finish(p1), self.finish(p2)]
+        self.assertEqual([r[0] for r in results], [0, 0], results)
+        self.assertEqual(
+            sorted(r["pane_id"] for r in self.records()), ["w1:p1", "w2:p1"])
+
+    def test_force_allows_duplicate_active_pane(self):
+        self.set_agent_override("w1:p1", agent_status="working",
+                                revision=2, state_change_seq=2)
+        r1 = self.fanout("submit", "--pane", "w1:p1", "--prompt", "first")
+        self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+        r2 = self.fanout("submit", "--pane", "w1:p1", "--prompt", "second")
+        self.assertEqual(r2.returncode, 1, r2.stderr + r2.stdout)
+        self.assertIn("already has active record", r2.stderr)
+        r3 = self.fanout("submit", "--pane", "w1:p1", "--prompt", "third",
+                         "--force")
+        self.assertEqual(r3.returncode, 0, r3.stderr + r3.stdout)
+        self.assertEqual(
+            len([r for r in self.records() if r["pane_id"] == "w1:p1"]), 2)
+
+    def test_sequential_submit_after_settled_record_still_allowed(self):
+        r1 = self.fanout("submit", "--pane", "w1:p1", "--prompt", "first")
+        self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+        self.assertEqual(self.records()[0]["status"], "done")
+        r2 = self.fanout("submit", "--pane", "w1:p1", "--prompt", "second")
+        self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+        self.assertEqual(len(self.records()), 2)
 
 
 class TemplateTests(Base):

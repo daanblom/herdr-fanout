@@ -1863,6 +1863,8 @@ def cmd_submit(args):
 
     limit = stall_seconds(args.stall_seconds)
     # Append-only guard: refuse duplicate active worker or reviewer panes unless --force.
+    # The lock spans the guard, prompt I/O and append so two concurrent submits cannot
+    # both pass the guard before either record is persisted.
     with state_lock(state_path()):
         state = load_state_unlocked(state_path())
         active_by_pane = {r["pane_id"]: r["id"] for r in state["records"]
@@ -1885,11 +1887,10 @@ def cmd_submit(args):
                     return EXIT_ATTENTION
                 batch.add(pane)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(jobs), 16)) as pool:
-        futures = [pool.submit(submit_one, j, limit) for j in jobs]
-        records = [f.result() for f in futures]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(jobs), 16)) as pool:
+            futures = [pool.submit(submit_one, j, limit) for j in jobs]
+            records = [f.result() for f in futures]
 
-    with state_lock(state_path()):
         state = load_state_unlocked(state_path())
         state.setdefault("records", []).extend(records)
         advance_reviews(state, limit)
