@@ -153,6 +153,10 @@ if argv and argv[0] == "agent":
         if "--source" in rest:
             source = rest[rest.index("--source") + 1]
         if source == "recent-unwrapped":
+            ro = (state.get("report_override") or {}).get(pane)
+            if isinstance(ro, str):
+                sys.stdout.write(ro)
+                sys.exit(0)
             rv = (state.get("read_override") or {}).get(pane)
             if isinstance(rv, list):
                 text = rv.pop(0) if rv else "REVIEW: PASS\\n"
@@ -1679,6 +1683,57 @@ class ReviewRetryTests(Base):
         r = self.fanout("review", "--id", rid)
         self.assertEqual(r.returncode, 1)
         self.assertIn("no review pane", r.stderr)
+
+
+class CommTests(StubOverrides):
+    """Worker -> orchestrator reports and orchestrator -> worker messages."""
+
+    def set_report_output(self, pane, text):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("report_override", {})[pane] = text
+        p.write_text(json.dumps(st))
+
+    def test_report_footer_injects_contract_and_tracks_reports(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "build it", "--report-footer")
+        rec = self.records()[-1]
+        self.assertTrue(rec["want_reports"])
+        self.assertIn("FANOUT:STATUS", rec["effective_prompt"])
+
+        self.set_report_output("w1:p1",
+                               "working\nFANOUT:STATUS running\nFANOUT:NOTE halfway\n")
+        s = self.fanout("status", "--id", rec["id"])
+        self.assertEqual(s.returncode, 0, s.stderr + s.stdout)
+        self.assertIn("REPORT", s.stdout)
+        row = self.record(rec["id"])
+        self.assertEqual(row["reports"]["STATUS"], "running")
+        self.assertEqual(row["reports"]["NOTE"], "halfway")
+
+    def test_message_delivers_and_rearms_the_worker(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "first")
+        rec = self.records()[-1]
+        self.assertEqual(rec["status"], "done")
+        r = self.fanout("message", "--id", rec["id"], "--text", "keep going")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        row = self.record(rec["id"])
+        self.assertEqual(row["status"], "working")
+        self.assertEqual(len(row["messages"]), 1)
+        self.assertEqual(row["messages"][0]["text"], "keep going")
+        prompts = self.stub_state()["prompts"]
+        self.assertTrue(any(p["text"] == "keep going" for p in prompts if p["pane_id"] == "w1:p1"))
+
+    def test_message_refused_when_worker_is_blocked(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "first")
+        rec = self.records()[-1]
+        self.env["HERDR_STUB_FAIL_PROMPT_AFTER"] = "1"
+        r = self.fanout("message", "--id", rec["id"], "--text", "second")
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        row = self.record(rec["id"])
+        self.assertEqual(row["status"], "needs")
+        self.assertEqual(row["reason"], "Message not delivered")
+        self.assertIn("agent_blocked", row["evidence"])
+        self.assertEqual(row.get("messages", []), [])
 
 
 class VersionTests(Base):

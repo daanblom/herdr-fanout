@@ -72,6 +72,15 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
    `worktree remove --id ID --close-workspace --delete-branch`. Never merges
    or deletes automatically.
 
+7. Talk to workers both ways (opt-in, kind-agnostic):
+   - worker -> orch: `submit --report-footer` appends a `FANOUT:<KIND> <text>`
+     contract to the prompt; `status`/`wait` fold the newest line per kind into
+     the record's `reports` and print a `REPORT <id> ...` line.
+   - orch -> worker: `herdr-fanout message --id ID --text TEXT` delivers a
+     tracked follow-up via `herdr agent prompt` and re-arms the worker; a blocked
+     worker refuses (record settles `needs`, `Message not delivered`).
+   - a `{{orch_pane}}` builtin carries this orchestrator's pane id in prompts.
+
 ## Pitfalls
 
 - JSON rules: every root pane id (`review_pane`, `pane`) must be unique across

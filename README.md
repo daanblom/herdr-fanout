@@ -86,6 +86,13 @@ Re-run a fresh review for a worker whose review failed or produced no verdict:
 herdr-fanout review --id <worker id>        # add --force to re-review a live/active worker
 ```
 
+Send a follow-up to a worker, and opt jobs into the worker->orch report channel:
+
+```sh
+herdr-fanout message --id <worker id> --text "also cover the empty-input case"
+herdr-fanout submit --report-footer --pane w1:p1 --prompt "build it"
+```
+
 ## Features
 
 - Concurrent non-blocking `submit` (no `--wait`, no shell, prompts passed as argv)
@@ -103,6 +110,10 @@ herdr-fanout review --id <worker id>        # add --force to re-review a live/ac
   fresh review runs, up to N rounds, before it settles `needs`
 - Automatic re-review for worktree workers: a failed/empty-worktree review is
   retried once the worker commits again (bounded by `REVIEW_RETRY_CAP`)
+- Orchestrator <-> worker messaging: `--report-footer` opts workers into a
+  `FANOUT:<KIND> <text>` report channel (`status`/`wait` fold it into record
+  `reports`); `message --id ID --text ...` delivers a tracked follow-up to a
+  worker pane and re-arms it
 - Explicit `worktree list` / `merge` / `remove` helpers (never automatic)
 - Worktree repo root registered in Codex config so `agent start` does not stall
   on the folder-trust prompt

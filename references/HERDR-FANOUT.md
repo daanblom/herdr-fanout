@@ -62,6 +62,10 @@ herdr-fanout status --stall-seconds 120
 # Re-run a fresh review for a worker whose review failed / produced no verdict
 herdr-fanout review --id f1a2b3c4            # --force to bypass the busy/active guards
 
+# Send a follow-up to a worker pane; opt jobs into the FANOUT: report channel
+herdr-fanout message --id f1a2b3c4 --text "also handle the empty-input case"
+herdr-fanout submit --report-footer --pane w1:p1 --prompt "build it"
+
 # Wait for active records, or return when the first settles
 herdr-fanout wait --timeout 120000 --poll-ms 1500
 herdr-fanout wait --any --timeout 30000 --json
@@ -563,6 +567,42 @@ failed review is not retried automatically. Use `herdr-fanout review --id ID`
 to start a fresh review child on demand for any worker record (it refuses a
 record that is mid-review or whose worker pane is still `working`/`blocked`
 unless `--force`; `--id` must be a worker with a `review_pane`).
+
+## Orchestrator <-> worker messaging
+
+Both directions are opt-in, plain-text, and kind-agnostic (no agent tooling
+needed, so they work for codex/opencode/hermes alike).
+
+**Worker -> orchestrator (reports).** Submit with `--report-footer` (JSON
+`report_footer: true`) to append a short contract to each worker prompt asking
+it to emit tagged lines as it works:
+
+```
+FANOUT:STATUS <running|done|blocked>
+FANOUT:NOTE <one-line update>
+FANOUT:BLOCKER <what is blocking you>
+FANOUT:QUESTION <question for the orchestrator>
+FANOUT:ARTIFACT <path you produced>
+```
+
+`status`/`wait` read each such worker's pane, keep the newest line per kind in
+the record's `reports` (with `reports_at`), print a `REPORT <id> ...` summary
+line, and include `reports` in `--json`. Records without `want_reports` skip the
+extra read, so only opted-in jobs pay for it.
+
+**Orchestrator -> worker (messages).** `herdr-fanout message --id ID --text TEXT`
+sends a follow-up with `herdr agent prompt <worker pane> <text>`, appends it to
+the record's `messages`, and re-arms the worker (`working`, fresh baselines,
+`activity_seen=false`, review reset to `pending` when a `review_pane` is
+configured) so `wait` tracks the new turn and a later clean `done` is reviewed
+again. If the worker is blocked, delivery is refused: the record settles `needs`
+with reason `Message not delivered`, and you answer the pane yourself, then
+retry. `--force` skips the mid-review guard. `message` only targets worker
+records.
+
+A `{{orch_pane}}` builtin (this orchestrator's own pane, from `HERDR_PANE_ID`)
+is available in prompts so a hermes-kind worker could message the orchestrator
+back with `herdr agent prompt {{orch_pane}} ...` if instructed to.
 
 ## Auto-fix rounds (`--max-fix-rounds`)
 

@@ -12,6 +12,7 @@ Usage:
   herdr-fanout wait [--id ID | --pane PANE] [--any] [--timeout MS]
                     [--poll-ms MS] [--stall-seconds N] [--json]
   herdr-fanout review --id ID [--force]
+  herdr-fanout message --id ID --text TEXT [--force]
   herdr-fanout list [--json]
   herdr-fanout clean [--hours N | --all] [--json]
   herdr-fanout worktree list [--id ID] [--json]
@@ -75,6 +76,11 @@ PANE_RE = re.compile(r"^[A-Za-z0-9_-]+:p[A-Za-z0-9_-]+$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 REVIEW_PASS_RE = re.compile(r"^\s*REVIEW:\s*PASS\b", re.IGNORECASE)
 REVIEW_FAIL_RE = re.compile(r"^\s*REVIEW:\s*FAIL:?\s*(.*)$", re.IGNORECASE)
+# Worker -> orchestrator reporting trailer (opt-in via submit --report-footer).
+REPORT_RE = re.compile(
+    r"^\s*FANOUT:\s*(NOTE|STATUS|BLOCKER|QUESTION|ARTIFACT)\s+(.*)$",
+    re.IGNORECASE)
+REPORT_KINDS = ("STATUS", "NOTE", "BLOCKER", "QUESTION", "ARTIFACT")
 
 # Template/variable support (JSON --file jobs only). A placeholder is `{{name}}`
 # with optional surrounding spaces/tabs; names match [A-Za-z_][A-Za-z0-9_]*.
@@ -270,6 +276,9 @@ def builtin_vars(rec):
         "spawned_workspace_id": rec.get("spawned_workspace_id") or "",
         "spawned_pane_id": rec.get("spawned_pane_id") or "",
         "spawned_agent_name": rec.get("spawned_agent_name") or "",
+        # The orchestrator's own pane, so a hermes-kind worker could message
+        # back with `herdr agent prompt {{orch_pane}} ...` if asked to.
+        "orch_pane": os.environ.get("HERDR_PANE_ID") or "",
     }
 
 
@@ -849,6 +858,54 @@ def read_review_verdict(pane):
     return verdict, reason, evidence
 
 
+def read_worker_reports(pane):
+    """Parse the newest `FANOUT:<KIND> <text>` trailer line per kind.
+
+    Returns a `{KIND: text}` dict (upper-case kinds), empty when the worker
+    emitted none. This is the worker -> orchestrator reporting channel; it is
+    a plain text convention so it works for any agent kind.
+    """
+    ok, text, _stderr, _note = herdr_call_raw(
+        ["agent", "read", pane, "--source", "recent-unwrapped", "--lines", "120"],
+        timeout=8.0,
+    )
+    if not ok or not text:
+        return {}
+    found = {}
+    for line in text.splitlines():
+        m = REPORT_RE.match(line)
+        if m:
+            found[m.group(1).upper()] = compact(m.group(2).strip(), 200)
+    return found
+
+
+def refresh_worker_reports(rec):
+    """Fold a worker pane's FANOUT: trailer lines into the record in place."""
+    if not rec.get("want_reports") or not rec.get("pane_id"):
+        return
+    if rec.get("status") == "reviewing":
+        return
+    reports = read_worker_reports(rec["pane_id"])
+    if reports:
+        rec.setdefault("reports", {}).update(reports)
+        rec["reports_at"] = utcnow()
+
+
+def report_footer():
+    """Instruction appended to a worker prompt when --report-footer is set."""
+    return (
+        "\n\n---\n"
+        "Coordination protocol: report progress by appending short lines to your "
+        "output, each starting with the exact tag (the orchestrator parses them):\n"
+        "  FANOUT:STATUS <running|done|blocked>\n"
+        "  FANOUT:NOTE <one-line progress update>\n"
+        "  FANOUT:BLOCKER <what is blocking you>\n"
+        "  FANOUT:QUESTION <a question for the orchestrator>\n"
+        "  FANOUT:ARTIFACT <path to a file you produced>\n"
+        "Emit `FANOUT:STATUS done` when you finish. Keep each line on its own line."
+    )
+
+
 # ---------------------------------------------------------------------------
 # State persistence (outside any git repo; atomic replace + advisory lock)
 # ---------------------------------------------------------------------------
@@ -1173,6 +1230,10 @@ def make_record(pane, prompt, kind="worker", parent_id=None,
         "evidence": "",
         "result": "",
         "note": "",
+        "messages": [],
+        "reports": {},
+        "reports_at": None,
+        "want_reports": False,
         "review_pane": review_pane,
         "review_prompt": review_prompt,
         "review_id": None,
@@ -1380,6 +1441,12 @@ def submit_one(job, stall_s):
         rec["effective_prompt"] = f"Work in {cwd}\n\n{rec['prompt']}"
     else:
         rec["effective_prompt"] = rec["prompt"]
+
+    if job.get("report_footer"):
+        rec["want_reports"] = True
+        rec["report_footer"] = True
+        rec["reports"] = {}
+        rec["effective_prompt"] += report_footer()
 
     rec = populate_and_verify(rec, stall_s)
     if (spawn and rec.get("spawned_workspace_id") and not rec.get("workspace_closed")
@@ -1691,7 +1758,7 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
                        default_review_pane, default_review_prompt,
                        default_cwd, default_worktree, default_worktree_base,
                        default_spawn, default_spawn_kind, default_spawn_label,
-                       default_max_fix_rounds=0):
+                       default_max_fix_rounds=0, default_report_footer=False):
     """Build one templated job from a JSON object.
 
     Config fields (pane, review_pane, cwd, worktree, worktree_base, spawn kind)
@@ -1769,6 +1836,14 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
                 f"{file_path}: job 'max_fix_rounds' must be an integer >= 0")
         max_fix_rounds = raw_mfr
 
+    raw_rf = item.get("report_footer", _MISSING)
+    if raw_rf is _MISSING:
+        report_footer = default_report_footer
+    elif isinstance(raw_rf, bool):
+        report_footer = raw_rf
+    else:
+        raise ValueError(f"{file_path}: job 'report_footer' must be true/false")
+
     # Only values that came from the JSON job are template-rendered; a value that
     # fell back to a CLI flag default stays literal (CLI text is never templated).
     job = {
@@ -1783,6 +1858,7 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
         "spawn_kind": spawn_kind,
         "spawn_label": spawn_label,
         "max_fix_rounds": max_fix_rounds,
+        "report_footer": report_footer,
         "templated": True,
         "var_map": var_map,
         "render_prompt": True,
@@ -1805,7 +1881,7 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
 def read_file_jobs(file_path, cli_vars, default_review_pane, default_review_prompt,
                    default_cwd, default_worktree, default_worktree_base,
                    default_spawn, default_spawn_kind, default_spawn_label,
-                   default_max_fix_rounds=0):
+                   default_max_fix_rounds=0, default_report_footer=False):
     """Load and build jobs from one --file (array or {"vars", "jobs"} object)."""
     with open(file_path, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
@@ -1835,7 +1911,8 @@ def read_file_jobs(file_path, cli_vars, default_review_pane, default_review_prom
                          "spawn": bool(default_spawn),
                          "spawn_kind": default_spawn_kind,
                          "spawn_label": default_spawn_label,
-                         "max_fix_rounds": default_max_fix_rounds})
+                         "max_fix_rounds": default_max_fix_rounds,
+                         "report_footer": default_report_footer})
         return jobs
     else:
         raise UsageError(
@@ -1846,14 +1923,14 @@ def read_file_jobs(file_path, cli_vars, default_review_pane, default_review_prom
         item, file_path, file_vars, cli_vars, default_review_pane, default_review_prompt,
         default_cwd, default_worktree, default_worktree_base,
         default_spawn, default_spawn_kind, default_spawn_label,
-        default_max_fix_rounds) for item in items]
+        default_max_fix_rounds, default_report_footer) for item in items]
 
 
 def collect_pair_jobs(events, files, default_review_pane=None, default_review_prompt=None,
                       default_cwd=None, default_worktree=None,
                       default_worktree_base=None, default_spawn=False,
                       default_spawn_kind=None, default_spawn_label=None, cli_vars=None,
-                      default_max_fix_rounds=0):
+                      default_max_fix_rounds=0, default_report_footer=False):
     jobs = []
     if events:
         if default_spawn:
@@ -1873,7 +1950,8 @@ def collect_pair_jobs(events, files, default_review_pane=None, default_review_pr
                              "spawn": True,
                              "spawn_kind": default_spawn_kind,
                              "spawn_label": default_spawn_label,
-                             "max_fix_rounds": default_max_fix_rounds})
+                             "max_fix_rounds": default_max_fix_rounds,
+                             "report_footer": default_report_footer})
         else:
             if len(events) % 2 != 0:
                 raise ValueError("each --pane must be paired with exactly one --prompt")
@@ -1890,14 +1968,15 @@ def collect_pair_jobs(events, files, default_review_pane=None, default_review_pr
                              "worktree": default_worktree,
                              "worktree_base": default_worktree_base,
                              "spawn": False, "spawn_kind": None, "spawn_label": None,
-                             "max_fix_rounds": default_max_fix_rounds})
+                             "max_fix_rounds": default_max_fix_rounds,
+                             "report_footer": default_report_footer})
 
     for file_path in files:
         jobs.extend(read_file_jobs(
             file_path, cli_vars or {}, default_review_pane, default_review_prompt,
             default_cwd, default_worktree, default_worktree_base,
             default_spawn, default_spawn_kind, default_spawn_label,
-            default_max_fix_rounds))
+            default_max_fix_rounds, default_report_footer))
     return jobs
 
 
@@ -1915,7 +1994,7 @@ def cmd_submit(args):
                                  default_rpane, default_rprompt,
                                  args.cwd, args.worktree, args.worktree_base,
                                  args.spawn, args.spawn_kind, args.spawn_label,
-                                 cli_vars, args.max_fix_rounds)
+                                 cli_vars, args.max_fix_rounds, args.report_footer)
     except UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -2067,6 +2146,9 @@ def cmd_status(args):
         # Re-check attention-settled records: if the prompt was answered and
         # the pane moved on, resume tracking instead of leaving them frozen.
         revive_found(state, selected, limit)
+        # Capture worker -> orchestrator FANOUT: reports even for settled rows.
+        for rec in selected:
+            refresh_worker_reports(rec)
         to_refresh = [r for r in selected if not is_settled(r) and r.get("status") != "reviewing"]
         for rec in list(selected):
             child = linked_review_child(state, rec)
@@ -2087,6 +2169,8 @@ def cmd_status(args):
                 print(f"NEEDS {rec['id']} ({rec['pane_id']}): {rec.get('reason', '')} | "
                       f"{compact(rec.get('evidence') or rec.get('review_evidence', ''), 200)}; "
                       "NOT answered", file=sys.stderr)
+        for rec in display:
+            print_reports(rec)
     return EXIT_OK
 
 
@@ -2143,6 +2227,79 @@ def cmd_review(args):
         child = started[0]
         print(f"review started: {child['id']} on {child['pane_id']} for {rec['id']}; "
               f"worker now {effective_status(rec)}")
+    return EXIT_OK
+
+
+def cmd_message(args):
+    """Deliver an explicit follow-up message to a worker pane (orch -> worker)."""
+    if not args.text or not args.text.strip():
+        print("error: message text is empty", file=sys.stderr)
+        return EXIT_ATTENTION
+    path = state_path()
+    limit = stall_seconds(None)
+    with state_lock(path):
+        state = load_state_unlocked(path)
+        rec = next((r for r in state.get("records", []) if r["id"] == args.id), None)
+        if rec is None:
+            print(f"error: record {args.id} not found", file=sys.stderr)
+            return EXIT_ATTENTION
+        if rec.get("kind", "worker") != "worker":
+            print(f"error: record {args.id} is a {rec.get('kind')}; "
+                  "message only targets worker records", file=sys.stderr)
+            return EXIT_ATTENTION
+        pane = rec.get("pane_id")
+        if not pane:
+            print(f"error: record {args.id} has no pane", file=sys.stderr)
+            return EXIT_ATTENTION
+        if not args.force and rec.get("status") == "reviewing":
+            print(f"error: record {args.id} is reviewing; wait for the review to "
+                  "settle (or pass --force)", file=sys.stderr)
+            return EXIT_ATTENTION
+        baseline, _code, _msg = agent_get(pane)
+        now = utcnow()
+        if baseline is not None:
+            rec["workspace"] = baseline.get("workspace_id") or rec.get("workspace")
+            rec["baseline_agent_status"] = baseline.get("agent_status")
+            rec["baseline_revision"] = baseline.get("revision")
+            rec["baseline_state_change_seq"] = baseline.get("state_change_seq")
+            rec["baseline_completion_seq"] = baseline.get("completion_seq")
+        ok, _payload, pcode, pmsg = herdr_call(["agent", "prompt", pane, args.text],
+                                                timeout=15.0)
+        if not ok:
+            status = "needs" if pcode == "agent_blocked" else "error"
+            rec["status"] = status
+            rec["reason"] = "Message not delivered"
+            rec["evidence"] = compact(f"herdr agent prompt: {pcode}: {pmsg}", 200)
+            rec["result"] = compact(f"{status}: message not delivered: {pcode}", 200)
+            rec["note"] = ("message refused: the agent is blocked; inspect the pane, "
+                           "answer the prompt yourself, then retry")
+            save_state_unlocked(path, state)
+            print(f"error: message not delivered ({pcode}); record {rec['id']} "
+                  f"is now {status}", file=sys.stderr)
+            return EXIT_ATTENTION
+        rec.setdefault("messages", []).append({
+            "text": compact(args.text, 500),
+            "sent_at": now,
+        })
+        # The worker starts a fresh turn: re-arm it so wait tracks the new work
+        # and a later clean done can be reviewed again.
+        rec["status"] = "working"
+        rec["reason"] = ""
+        rec["evidence"] = ""
+        rec["result"] = "message delivered; awaiting worker activity"
+        rec["note"] = "explicit follow-up message delivered"
+        rec["activity_seen"] = False
+        rec["last_change_at"] = now
+        rec["last_observed_fp"] = None
+        rec["last_screen_fp"] = pane_screen_fp(pane)
+        rec["review_id"] = None
+        rec["review_verdict"] = None
+        rec["review_started_at"] = None
+        rec["review_settled_at"] = now
+        if rec.get("review_pane"):
+            rec["review_status"] = "pending"
+        save_state_unlocked(path, state)
+        print(f"message delivered to {rec['id']} ({pane}); worker now working")
     return EXIT_OK
 
 
@@ -2550,6 +2707,15 @@ def print_attention(rec):
           f"evidence: {compact(ev, 200)}; NOT answered", file=sys.stderr)
 
 
+def print_reports(rec):
+    """Print a worker's FANOUT: trailer lines, if any, one summary line."""
+    reports = rec.get("reports") or {}
+    if not reports:
+        return
+    parts = " | ".join(f"{k}={v}" for k, v in reports.items())
+    print(f"REPORT {rec['id']} ({rec['pane_id']}): {compact(parts, 300)}")
+
+
 def _wait_selection(state: dict, args, limit: float):
     """Resolve the records to wait on and the review children to watch.
 
@@ -2649,6 +2815,8 @@ def _print_wait_final(primary: list, attention: list) -> None:
     for rec in primary:
         print(f"{rec['id']}  {rec['pane_id']:<10} "
               f"{effective_status(rec):<12} {rec.get('reason') or rec.get('result', '')}")
+    for rec in primary:
+        print_reports(rec)
     for rec in attention:
         if effective_status(rec) == "needs":
             print(f"  reason: {rec.get('reason')} | "
@@ -2691,6 +2859,8 @@ def cmd_wait(args):
             _wait_apply_timeouts(all_watch, deadlines, now, args.timeout)
             active = _wait_active(all_watch, deadlines, now)
             poll_active_panes(active, by_id, limit)
+            for rec in all_watch:
+                refresh_worker_reports(rec)
             advance_reviews(state, limit)
             # Include newly created review children in the watch set with same deadline.
             _wait_include_new_children(state, primary_ids, deadlines, watch_ids,
@@ -2780,6 +2950,9 @@ def build_parser():
                           help="auto-fix rounds after a reviewer REVIEW: FAIL (default 0: no "
                                "automatic re-prompt); each round re-prompts the worker with the "
                                "reviewer's findings and runs a fresh review")
+    p_submit.add_argument("--report-footer", action="store_true",
+                          help="append a FANOUT:<KIND> reporting contract to each worker "
+                               "prompt and track the lines it emits (worker -> orchestrator)")
     p_submit.add_argument("--stall-seconds", type=float, default=None,
                           help="seconds without state change before stalled (default 300)")
     p_submit.set_defaults(func=cmd_submit)
@@ -2803,6 +2976,14 @@ def build_parser():
                           help="re-review even if the record is already reviewing or "
                                "the worker pane is still active")
     p_review.set_defaults(func=cmd_review)
+
+    p_message = sub.add_parser(
+        "message", help="deliver a follow-up message to a worker pane (orch -> worker)")
+    p_message.add_argument("--id", required=True, help="worker record id")
+    p_message.add_argument("--text", required=True, help="message text")
+    p_message.add_argument("--force", action="store_true",
+                           help="send even while the record is being reviewed")
+    p_message.set_defaults(func=cmd_message)
 
     p_wait = sub.add_parser("wait", help="wait for active records (or one job id)")
     add_filter(p_wait)
