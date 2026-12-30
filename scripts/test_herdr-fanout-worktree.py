@@ -1601,6 +1601,55 @@ class TemplateTests(Base):
         self.assertEqual(self.last_record()["prompt"], "a{{ }}b{{1bad}}c{{x")
 
 
+class ReviewRetryTests(Base):
+    """A failed empty-worktree review is retried once the worker commits."""
+
+    def set_review_outputs(self, pane, outputs):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("read_override", {})[pane] = list(outputs)
+        p.write_text(json.dumps(st))
+
+    def rearm_pane(self, pane):
+        # The stub reports a pane "done" once it has ever been prompted; drop
+        # its prompt history so a fresh prompt makes it look active again,
+        # mirroring an idle reviewer that starts working on a new review.
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text())
+        st["prompts"] = [pr for pr in st["prompts"] if pr["pane_id"] != pane]
+        p.write_text(json.dumps(st))
+
+    def test_failed_empty_worktree_review_is_retried_after_commit(self):
+        self.set_review_outputs("w1:p2", [
+            "Reviewing...\n\nREVIEW: FAIL: worktree is empty\n",
+            "Work is present\n\nREVIEW: PASS\n",
+        ])
+        r = self.fanout("submit", "--worktree", str(self.repo), "--pane", "w1:p1",
+                        "--review-pane", "w1:p2", "--prompt", "do the work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records()
+                  if x.get("worktree_path") and x.get("kind") == "worker"][-1]
+        row = self.record(worker["id"])
+        # First review fired against the empty worktree and failed.
+        self.assertEqual(row["review_status"], "failed")
+        self.assertEqual(row["review_attempts"], 1)
+        self.assertEqual(row["review_base_commit"], row["worktree_base_commit"])
+
+        # The worker commits the real change after the (too early) review.
+        self.commit_in_worktree(worker, "feature.txt", "done\n")
+        self.rearm_pane("w1:p2")
+
+        s = self.fanout("status")
+        self.assertEqual(s.returncode, 0, s.stderr + s.stdout)
+        final = self.record(worker["id"])
+        self.assertEqual(final["review_status"], "passed")
+        self.assertEqual(final["status"], "accepted")
+        self.assertEqual(final["review_attempts"], 2)
+        reviews = [x for x in self.records() if x.get("kind") == "review"]
+        self.assertEqual(len(reviews), 2)
+
+
 class VersionTests(Base):
     ROOT = SCRIPT.parent.parent
 

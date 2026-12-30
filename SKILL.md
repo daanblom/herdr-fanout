@@ -85,12 +85,13 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
   Symptom: review fails "worktree is empty" seconds after submit while the
   codex pane is still working. Do not trust a `done` settlement seconds after
   submit for a non-trivial task: check the pane (`agent get`) and the worktree
-  (`git log`, files); once codex actually finishes, `status` revives the record
-  but does **not** launch another review (review_status stays `failed`) —
-  submit a fresh review-only job on the reviewer pane with the final commit
-  hash. Codex in a spawn worktree also prompts approval for `.venv/bin/pip
-  install` (network) and for `git add/commit`; inspect and answer those in the
-  pane.
+  (`git log`, files). For a **worktree** worker, once it actually commits, the
+  next `status`/`wait` auto-runs a fresh review (a failed empty-worktree review
+  is retried up to `REVIEW_RETRY_CAP`=3, keyed on the worktree HEAD moving past
+  the reviewed commit). A plain-pane (non-worktree) failed review is **not**
+  retried — submit a fresh review-only job on the reviewer pane yourself.
+  Codex in a spawn worktree also prompts approval for `.venv/bin/pip install`
+  (network) and for `git add/commit`; inspect and answer those in the pane.
 - Reviewer panes must actually exist and hold an agent when the review starts.
   `agent_not_found` means the pane vanished (closed pane/session), not a fanout
   bug; recreate the reviewer (prefer a workspace or a pane outside the user's

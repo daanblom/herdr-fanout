@@ -543,7 +543,20 @@ as before (`done`, never `accepted`).
 Review fields stored on records: `kind`, `parent_id`, `review_pane`,
 `review_prompt`, `review_id`, `review_status` (`none`/`pending`/`working`/
 `passed`/`failed`/`evidence`/`attention`), `review_verdict`, `review_evidence`,
-`review_started_at`, `review_settled_at`.
+`review_started_at`, `review_settled_at`, `review_attempts` and
+`review_base_commit`.
+
+### Retrying a failed review of an empty worktree
+
+The false-idle symptom (worker settles `done` before its commits land) can fire
+a review against an empty worktree that then fails. For a **worktree** worker
+whose `review_status` is `failed`/`evidence`, the next `status`/`wait` re-checks
+the live worker pane: when the worktree HEAD has moved past `review_base_commit`
+(the commit the failed review saw) and the worker pane is `done`/`idle`, the
+record is re-armed (`review_status=pending`, `review_id=null`) so a fresh review
+starts automatically, up to `review_attempts` = 3 (`REVIEW_RETRY_CAP`). This is
+worktree-only and never changes a `PASS`/real `FAIL` verdict; a plain-pane
+failed review still needs a manual fresh review.
 
 ## Auto-fix rounds (`--max-fix-rounds`)
 

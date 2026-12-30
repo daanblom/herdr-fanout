@@ -93,6 +93,7 @@ WAIT_DEFAULT_TIMEOUT_MS = 60000
 WAIT_DEFAULT_POLL_MS = _env_num("HERDR_FANOUT_WAIT_POLL_MS", 1500, int)
 MIN_WAIT_POLL_SEC = _env_num("HERDR_FANOUT_MIN_WAIT_POLL_SEC", 0.2)
 DEFAULT_STALL_SECONDS = 300.0
+REVIEW_RETRY_CAP = 3
 
 ACTIVE = frozenset({"submitted_unverified", "working", "reviewing"})
 SETTLED = frozenset({"done", "idle", "needs", "error", "timeout", "stopped", "stalled",
@@ -299,6 +300,14 @@ def git_run(args, repo=None, timeout=30.0):
     except OSError as exc:
         return 126, "", str(exc)
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def worktree_head(path):
+    """Return a worktree's current HEAD sha, or None if it cannot be read."""
+    if not path:
+        return None
+    code, out, _err = git_run(["rev-parse", "HEAD"], repo=path, timeout=10.0)
+    return out.strip() if code == 0 else None
 
 
 def worktree_root():
@@ -1166,6 +1175,8 @@ def make_record(pane, prompt, kind="worker", parent_id=None,
         "review_pane": review_pane,
         "review_prompt": review_prompt,
         "review_id": None,
+        "review_attempts": 0,
+        "review_base_commit": None,
         "review_status": "pending" if review_pane else "none",
         "review_verdict": None,
         "review_evidence": "",
@@ -1400,6 +1411,10 @@ def start_review(parent, stall_s):
         parent["result"] = "done (review not started: reviewer pane is the worker pane)"
         parent["note"] = "pick a different --review-pane"
         return None, True
+    # Count this attempt and snapshot the worktree HEAD so a later failed review
+    # can detect whether the worker committed anything after it was reviewed.
+    parent["review_attempts"] = int(parent.get("review_attempts") or 0) + 1
+    parent["review_base_commit"] = worktree_head(parent.get("worktree_path"))
     configured_prompt = parent.get("review_prompt")
     if configured_prompt:
         prompt = custom_review_prompt(configured_prompt, parent)
@@ -1578,9 +1593,48 @@ def propagate_review(parent, child):
     parent["note"] = "reviewer attention; not answered"
 
 
+def maybe_retry_review(rec):
+    """Re-arm a worker's failed review once its worktree has new commits.
+
+    The documented false-idle symptom reviews an empty worktree: the worker
+    settles `done` before its commits land, the review fails, and nothing
+    re-runs it. When a worktree worker's review failed (or produced no
+    verdict) and the worktree has since advanced past the commit that review
+    saw, and the worker pane has stopped working, reset the record so a fresh
+    review starts on this pass. Bounded by REVIEW_RETRY_CAP and only applies
+    to worktree workers, so a plain-pane review is never retried.
+    """
+    if rec.get("kind", "worker") != "worker":
+        return
+    if rec.get("review_status") not in ("failed", "evidence"):
+        return
+    if not rec.get("review_pane") or not rec.get("worktree_path"):
+        return
+    if int(rec.get("review_attempts") or 0) >= REVIEW_RETRY_CAP:
+        return
+    base = rec.get("review_base_commit")
+    head = worktree_head(rec["worktree_path"])
+    if not base or not head or head == base:
+        return
+    agent, _code, _msg = agent_get(rec["pane_id"])
+    if agent is None or (agent.get("agent_status") or "") not in ("done", "idle"):
+        return
+    rec["status"] = "done"
+    rec["review_status"] = "pending"
+    rec["review_id"] = None
+    rec["review_verdict"] = None
+    rec["review_settled_at"] = None
+    rec["reason"] = ""
+    rec["evidence"] = ""
+    rec["result"] = "done (re-review after the worker committed)"
+    rec["note"] = "re-reviewing: worktree advanced past the failed review"
+
+
 def advance_reviews(state, stall_s):
     """Start reviews for cleanly done workers and propagate settled children."""
     records = state.setdefault("records", [])
+    for rec in list(records):
+        maybe_retry_review(rec)
     for rec in list(records):
         if (rec.get("kind", "worker") == "worker" and rec.get("status") == "done"
                 and rec.get("review_pane") and not rec.get("review_id")

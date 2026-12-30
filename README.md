@@ -95,6 +95,8 @@ herdr-fanout worktree remove --id <job id> --close-workspace --delete-branch
 - Auto-fix rounds (`--max-fix-rounds N`, JSON `max_fix_rounds`): on an explicit
   `REVIEW: FAIL` the worker is re-prompted with the reviewer's findings and a
   fresh review runs, up to N rounds, before it settles `needs`
+- Automatic re-review for worktree workers: a failed/empty-worktree review is
+  retried once the worker commits again (bounded by `REVIEW_RETRY_CAP`)
 - Explicit `worktree list` / `merge` / `remove` helpers (never automatic)
 - Worktree repo root registered in Codex config so `agent start` does not stall
   on the folder-trust prompt
