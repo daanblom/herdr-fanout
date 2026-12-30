@@ -89,7 +89,8 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
   next `status`/`wait` auto-runs a fresh review (a failed empty-worktree review
   is retried up to `REVIEW_RETRY_CAP`=3, keyed on the worktree HEAD moving past
   the reviewed commit). A plain-pane (non-worktree) failed review is **not**
-  retried — submit a fresh review-only job on the reviewer pane yourself.
+  retried automatically — run `herdr-fanout review --id ID` to start a fresh
+  review child (use `--force` if the worker pane is still active).
   Codex in a spawn worktree also prompts approval for `.venv/bin/pip install`
   (network) and for `git add/commit`; inspect and answer those in the pane.
 - Reviewer panes must actually exist and hold an agent when the review starts.

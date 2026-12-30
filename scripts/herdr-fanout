@@ -11,6 +11,7 @@ Usage:
   herdr-fanout status [--id ID | --pane PANE] [--stall-seconds N] [--json]
   herdr-fanout wait [--id ID | --pane PANE] [--any] [--timeout MS]
                     [--poll-ms MS] [--stall-seconds N] [--json]
+  herdr-fanout review --id ID [--force]
   herdr-fanout list [--json]
   herdr-fanout clean [--hours N | --all] [--json]
   herdr-fanout worktree list [--id ID] [--json]
@@ -2089,6 +2090,62 @@ def cmd_status(args):
     return EXIT_OK
 
 
+def cmd_review(args):
+    """Re-run a fresh review for a worker record (explicit, one record)."""
+    path = state_path()
+    limit = stall_seconds(None)
+    with state_lock(path):
+        state = load_state_unlocked(path)
+        rec = next((r for r in state.get("records", []) if r["id"] == args.id), None)
+        if rec is None:
+            print(f"error: record {args.id} not found", file=sys.stderr)
+            return EXIT_ATTENTION
+        if rec.get("kind", "worker") != "worker":
+            print(f"error: record {args.id} is a {rec.get('kind')}; "
+                  "only worker records have reviews", file=sys.stderr)
+            return EXIT_ATTENTION
+        if not rec.get("review_pane"):
+            print(f"error: record {args.id} has no review pane "
+                  "(submit it with --review-pane)", file=sys.stderr)
+            return EXIT_ATTENTION
+        if not args.force and (rec.get("status") == "reviewing"
+                               or rec.get("review_status") == "working"):
+            print(f"error: record {args.id} is already being reviewed; "
+                  "pass --force to re-review anyway", file=sys.stderr)
+            return EXIT_ATTENTION
+        if not args.force:
+            agent, _code, _msg = agent_get(rec.get("pane_id"))
+            astat = (agent or {}).get("agent_status") or ""
+            if astat in ("working", "blocked"):
+                print(f"error: worker pane {rec.get('pane_id')} is still {astat}; "
+                      "wait for it to finish or pass --force", file=sys.stderr)
+                return EXIT_ATTENTION
+        # Drop the previous (settled) review link and re-arm the worker so
+        # advance_reviews starts exactly one fresh review child.
+        rec["status"] = "done"
+        rec["review_status"] = "pending"
+        rec["review_id"] = None
+        rec["review_verdict"] = None
+        rec["review_evidence"] = ""
+        rec["review_settled_at"] = None
+        rec["reason"] = ""
+        rec["evidence"] = ""
+        rec["note"] = f"manual re-review requested for {rec['id']}"
+        before = len(state["records"])
+        advance_reviews(state, limit)
+        started = [r for r in state["records"][before:] if r.get("kind") == "review"]
+        save_state_unlocked(path, state)
+        if not started:
+            print(f"error: review did not start for {rec['id']} "
+                  f"(review_status={rec.get('review_status')}, "
+                  f"status={rec.get('status')})", file=sys.stderr)
+            return EXIT_ATTENTION
+        child = started[0]
+        print(f"review started: {child['id']} on {child['pane_id']} for {rec['id']}; "
+              f"worker now {effective_status(rec)}")
+    return EXIT_OK
+
+
 def cmd_list(args):
     records = load_state().get("records", [])
     if args.json:
@@ -2738,6 +2795,14 @@ def build_parser():
                           help="seconds without state change before stalled (default 300)")
     p_status.add_argument("--json", action="store_true", help="print JSON")
     p_status.set_defaults(func=cmd_status)
+
+    p_review = sub.add_parser(
+        "review", help="re-run a fresh review for a worker record (explicit)")
+    p_review.add_argument("--id", required=True, help="worker record id")
+    p_review.add_argument("--force", action="store_true",
+                          help="re-review even if the record is already reviewing or "
+                               "the worker pane is still active")
+    p_review.set_defaults(func=cmd_review)
 
     p_wait = sub.add_parser("wait", help="wait for active records (or one job id)")
     add_filter(p_wait)

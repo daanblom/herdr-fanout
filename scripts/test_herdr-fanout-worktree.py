@@ -1650,6 +1650,37 @@ class ReviewRetryTests(Base):
         self.assertEqual(len(reviews), 2)
 
 
+    def test_manual_review_command_restarts_a_failed_review(self):
+        self.set_review_outputs("w1:p2", [
+            "REVIEW: FAIL: nope\n",
+            "REVIEW: PASS\n",
+        ])
+        r = self.fanout("submit", "--pane", "w1:p1", "--review-pane", "w1:p2",
+                        "--prompt", "work")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        worker = [x for x in self.records() if x.get("kind") == "worker"][-1]
+        self.assertEqual(self.record(worker["id"])["review_status"], "failed")
+
+        self.rearm_pane("w1:p2")
+        r = self.fanout("review", "--id", worker["id"])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("review started", r.stdout)
+        row = self.record(worker["id"])
+        self.assertEqual(row["review_status"], "passed")
+        self.assertEqual(row["status"], "accepted")
+
+    def test_manual_review_refuses_unknown_and_plain_records(self):
+        r = self.fanout("review", "--id", "fnope0000")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not found", r.stderr)
+        r = self.fanout("submit", "--pane", "w1:p1", "--prompt", "no reviewer here")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rid = self.records()[-1]["id"]
+        r = self.fanout("review", "--id", rid)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no review pane", r.stderr)
+
+
 class VersionTests(Base):
     ROOT = SCRIPT.parent.parent
 

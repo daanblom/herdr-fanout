@@ -59,6 +59,9 @@ herdr-fanout status
 herdr-fanout status --pane w1:p1 --json
 herdr-fanout status --stall-seconds 120
 
+# Re-run a fresh review for a worker whose review failed / produced no verdict
+herdr-fanout review --id f1a2b3c4            # --force to bypass the busy/active guards
+
 # Wait for active records, or return when the first settles
 herdr-fanout wait --timeout 120000 --poll-ms 1500
 herdr-fanout wait --any --timeout 30000 --json
@@ -556,7 +559,10 @@ the live worker pane: when the worktree HEAD has moved past `review_base_commit`
 record is re-armed (`review_status=pending`, `review_id=null`) so a fresh review
 starts automatically, up to `review_attempts` = 3 (`REVIEW_RETRY_CAP`). This is
 worktree-only and never changes a `PASS`/real `FAIL` verdict; a plain-pane
-failed review still needs a manual fresh review.
+failed review is not retried automatically. Use `herdr-fanout review --id ID`
+to start a fresh review child on demand for any worker record (it refuses a
+record that is mid-review or whose worker pane is still `working`/`blocked`
+unless `--force`; `--id` must be a worker with a `review_pane`).
 
 ## Auto-fix rounds (`--max-fix-rounds`)
 

@@ -80,6 +80,12 @@ herdr-fanout worktree merge --id <job id>
 herdr-fanout worktree remove --id <job id> --close-workspace --delete-branch
 ```
 
+Re-run a fresh review for a worker whose review failed or produced no verdict:
+
+```sh
+herdr-fanout review --id <worker id>        # add --force to re-review a live/active worker
+```
+
 ## Features
 
 - Concurrent non-blocking `submit` (no `--wait`, no shell, prompts passed as argv)
