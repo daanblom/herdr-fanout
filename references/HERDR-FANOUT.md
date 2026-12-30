@@ -583,6 +583,7 @@ FANOUT:NOTE <one-line update>
 FANOUT:BLOCKER <what is blocking you>
 FANOUT:QUESTION <question for the orchestrator>
 FANOUT:ARTIFACT <path you produced>
+FANOUT:TO <target> <text>   (message a peer worker)
 ```
 
 `status`/`wait` read each such worker's pane, keep the newest line per kind in
@@ -603,6 +604,22 @@ records.
 A `{{orch_pane}}` builtin (this orchestrator's own pane, from `HERDR_PANE_ID`)
 is available in prompts so a hermes-kind worker could message the orchestrator
 back with `herdr agent prompt {{orch_pane}} ...` if instructed to.
+
+**Worker -> worker (relay).** The same opt-in trailer carries
+`FANOUT:TO <target> <text>` lines to message a peer. `<target>` is another
+worker record id, or `@all` for every other worker submitted in the same batch
+(the orchestrator is deliberately excluded — reports already reach it). The
+orchestrator resolves the target during `status`/`wait` and delivers via
+`herdr agent prompt`, so routing has a single source of truth. Delivery is
+queued-into-pane and the peer is re-armed like an explicit `message`. Safety:
+fan-out never injects into a `blocked` pane — the line is held and retried on a
+later pass (per-peer idempotency skips peers already delivered). Delivery is
+deduped by `target + text`; identical lines collapse, and a repeated line only
+re-delivers after the sender record is cleaned. The sender records each line in
+`messages_sent` (`to`, `text`, `sent_at`, `status`), the receiver in `messages`
+(`from`, `text`, `sent_at`, `source: "relay"`). At most `RELAY_MAX_PER_PASS`
+(5) new lines per sender per pass, each capped to `RELAY_TEXT_LIMIT` (300)
+characters, with a bounded `relay_seen` (last 200) idempotency set.
 
 ## Auto-fix rounds (`--max-fix-rounds`)
 
@@ -651,7 +668,9 @@ override that root. Each record also stores `id`, `pane_id`, `workspace`,
 `worktree_branch`, `worktree_base`, `worktree_base_commit`, `submitted_at`,
 `baseline_agent_status`, `baseline_revision`, `baseline_state_change_seq`,
 `baseline_completion_seq`, `status`, `activity_seen`, `last_seen_*` fields,
-`last_change_at`, `last_observed_fp`, `reason`, `evidence`, `result` and `note`.
+`last_change_at`, `last_observed_fp`, `reason`, `evidence`, `result`, `note`,
+`messages`, `messages_sent`, `reports`, `reports_at`, `want_reports` and
+`batch_id`.
 SPAWN records also store `spawned`, `spawn_kind`, `spawn_label`,
 `spawned_workspace_id`, `spawned_pane_id`, `spawned_tab_id`,
 `spawned_agent_name`, `spawned_at`, `workspace_closed`, and

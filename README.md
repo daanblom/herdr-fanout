@@ -114,6 +114,9 @@ herdr-fanout submit --report-footer --pane w1:p1 --prompt "build it"
   `FANOUT:<KIND> <text>` report channel (`status`/`wait` fold it into record
   `reports`); `message --id ID --text ...` delivers a tracked follow-up to a
   worker pane and re-arms it
+- Worker <-> worker relay: the same footer also enables `FANOUT:TO <target>
+  <text>` to message a peer worker (record id or `@all` in the batch); fan-out
+  routes it via `herdr agent prompt`, never injecting into a blocked pane
 - Explicit `worktree list` / `merge` / `remove` helpers (never automatic)
 - Worktree repo root registered in Codex config so `agent start` does not stall
   on the folder-trust prompt

@@ -1736,6 +1736,71 @@ class CommTests(StubOverrides):
         self.assertEqual(row.get("messages", []), [])
 
 
+class RelayTests(StubOverrides):
+    """Worker -> worker relay via the `FANOUT:TO` trailer line."""
+
+    def two_workers(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "A",
+                       "--pane", "w2:p1", "--prompt", "B", "--report-footer")
+        s1, s2 = self.by_pane("w1:p1"), self.by_pane("w2:p1")
+        self.assertEqual(s1["batch_id"], s2["batch_id"])
+        return s1, s2
+
+    def set_report_output(self, pane, text):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("report_override", {})[pane] = text
+        p.write_text(json.dumps(st))
+
+    def test_relay_to_all_delivers_to_batch_peer(self):
+        s1, s2 = self.two_workers()
+        self.set_report_output("w1:p1", "FANOUT:TO @all peer heads-up\n")
+        r = self.fanout("status", "--id", s1["id"])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        row = self.record(s2["id"])
+        self.assertEqual(len(row["messages"]), 1)
+        self.assertEqual(row["messages"][0]["from"], s1["id"])
+        self.assertEqual(row["messages"][0]["source"], "relay")
+        self.assertEqual(row["messages"][0]["text"], "peer heads-up")
+        sender = self.record(s1["id"])
+        self.assertEqual(sender["messages_sent"][0]["to"], "@all")
+        self.assertEqual(sender["messages_sent"][0]["status"], "delivered")
+        prompts = self.stub_state()["prompts"]
+        self.assertTrue(any(p["pane_id"] == "w2:p1" and "peer heads-up" in p["text"]
+                            for p in prompts))
+
+    def test_relay_to_explicit_record_id(self):
+        s1, s2 = self.two_workers()
+        self.set_report_output("w1:p1", "FANOUT:TO %s ping\n" % s2["id"])
+        r = self.fanout("status", "--id", s1["id"])
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.record(s2["id"])["messages"][0]["text"], "ping")
+        self.assertEqual(self.record(s1["id"])["messages_sent"][0]["to"], s2["id"])
+
+    def test_relay_is_deduped_across_passes(self):
+        s1, s2 = self.two_workers()
+        self.set_report_output("w1:p1", "FANOUT:TO @all once\nFANOUT:TO @all once\n")
+        self.fanout("status", "--id", s1["id"])
+        self.fanout("status", "--id", s1["id"])
+        self.assertEqual(len(self.record(s2["id"])["messages"]), 1)
+        self.assertEqual(len(self.record(s1["id"])["messages_sent"]), 1)
+
+    def test_relay_held_when_peer_blocked_then_retried(self):
+        s1, s2 = self.two_workers()
+        self.set_agent_override("w2:p1", agent_status="blocked")
+        self.set_report_output("w1:p1", "FANOUT:TO @all retry me\n")
+        self.fanout("status", "--id", s1["id"])
+        self.assertEqual(self.record(s2["id"])["messages"], [])
+        self.assertEqual(self.record(s1["id"])["messages_sent"][0]["status"], "held")
+        self.set_agent_override("w2:p1", agent_status="done")
+        self.fanout("status", "--id", s1["id"])
+        sent = self.record(s1["id"])["messages_sent"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["status"], "delivered")
+        self.assertEqual(self.record(s2["id"])["messages"][0]["text"], "retry me")
+
+
 class VersionTests(Base):
     ROOT = SCRIPT.parent.parent
 

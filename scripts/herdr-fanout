@@ -81,6 +81,10 @@ REPORT_RE = re.compile(
     r"^\s*FANOUT:\s*(NOTE|STATUS|BLOCKER|QUESTION|ARTIFACT)\s+(.*)$",
     re.IGNORECASE)
 REPORT_KINDS = ("STATUS", "NOTE", "BLOCKER", "QUESTION", "ARTIFACT")
+# Worker -> peer relay line: `FANOUT:TO <target> <text>`.
+RELAY_RE = re.compile(r"^\s*FANOUT:\s*TO\s+(\S+)\s+(.*)$", re.IGNORECASE)
+RELAY_MAX_PER_PASS = 5
+RELAY_TEXT_LIMIT = 300
 
 # Template/variable support (JSON --file jobs only). A placeholder is `{{name}}`
 # with optional surrounding spaces/tabs; names match [A-Za-z_][A-Za-z0-9_]*.
@@ -858,37 +862,145 @@ def read_review_verdict(pane):
     return verdict, reason, evidence
 
 
-def read_worker_reports(pane):
-    """Parse the newest `FANOUT:<KIND> <text>` trailer line per kind.
+def read_worker_trailer(pane):
+    """Parse a worker pane's FANOUT: trailer.
 
-    Returns a `{KIND: text}` dict (upper-case kinds), empty when the worker
-    emitted none. This is the worker -> orchestrator reporting channel; it is
-    a plain text convention so it works for any agent kind.
+    Returns `(reports, relay)`: `reports` maps the newest line per reporting
+    kind to its text ({KIND: text}); `relay` is the ordered list of `(target,
+    text)` from every `FANOUT:TO <target> <text>` line. A plain text convention
+    so it works for any agent kind.
     """
     ok, text, _stderr, _note = herdr_call_raw(
         ["agent", "read", pane, "--source", "recent-unwrapped", "--lines", "120"],
         timeout=8.0,
     )
     if not ok or not text:
-        return {}
-    found = {}
+        return {}, []
+    reports = {}
+    relay = []
     for line in text.splitlines():
+        m = RELAY_RE.match(line)
+        if m:
+            relay.append((m.group(1), compact(m.group(2).strip(), RELAY_TEXT_LIMIT)))
+            continue
         m = REPORT_RE.match(line)
         if m:
-            found[m.group(1).upper()] = compact(m.group(2).strip(), 200)
-    return found
+            reports[m.group(1).upper()] = compact(m.group(2).strip(), 200)
+    return reports, relay
 
 
-def refresh_worker_reports(rec):
-    """Fold a worker pane's FANOUT: trailer lines into the record in place."""
+def rearm_worker(rec, baseline, now, note):
+    """Re-arm a worker after a delivered prompt so `wait` tracks the new turn."""
+    if baseline is not None:
+        rec["workspace"] = baseline.get("workspace_id") or rec.get("workspace")
+        rec["baseline_agent_status"] = baseline.get("agent_status")
+        rec["baseline_revision"] = baseline.get("revision")
+        rec["baseline_state_change_seq"] = baseline.get("state_change_seq")
+        rec["baseline_completion_seq"] = baseline.get("completion_seq")
+    rec["status"] = "working"
+    rec["reason"] = ""
+    rec["evidence"] = ""
+    rec["result"] = "message delivered; awaiting worker activity"
+    rec["note"] = note
+    rec["activity_seen"] = False
+    rec["last_change_at"] = now
+    rec["last_observed_fp"] = None
+    rec["last_screen_fp"] = pane_screen_fp(rec.get("pane_id"))
+    rec["review_id"] = None
+    rec["review_verdict"] = None
+    rec["review_started_at"] = None
+    rec["review_settled_at"] = now
+    if rec.get("review_pane"):
+        rec["review_status"] = "pending"
+
+
+def relay_deliver(sender, receiver, text, now):
+    """Deliver one relayed message to a peer pane; return a status string."""
+    pane = receiver.get("pane_id")
+    if not pane:
+        return "unknown"
+    for m in receiver.get("messages", []):
+        if m.get("from") == sender["id"] and m.get("text") == text:
+            return "delivered"  # already delivered on an earlier pass; idempotent
+    agent, _code, _msg = agent_get(pane)
+    if agent is None:
+        return "unknown"
+    if (agent.get("agent_status") or "") == "blocked":
+        return "held"  # never inject into a blocked pane; retried next pass
+    from_label = sender.get("label") or sender["id"]
+    body = f"[relay {sender['id']} ({from_label}) -> {receiver['id']}] {text}"
+    ok, _payload, pcode, _pmsg = herdr_call(["agent", "prompt", pane, body], timeout=15.0)
+    if not ok:
+        return "held" if pcode == "agent_blocked" else "failed"
+    receiver.setdefault("messages", []).append({
+        "from": sender["id"], "text": text, "sent_at": now, "source": "relay",
+    })
+    rearm_worker(receiver, agent, now, note="relay message delivered")
+    return "delivered"
+
+
+def record_sent(sender, target, text, status, now):
+    """Record (or update) a relayed line on the sender's `messages_sent`."""
+    sent = sender.setdefault("messages_sent", [])
+    for entry in sent:
+        if entry.get("to") == target and entry.get("text") == text:
+            entry["status"] = status
+            entry["sent_at"] = now
+            return
+    sent.append({"to": target, "text": text, "sent_at": now, "status": status})
+
+
+def relay_worker_messages(state, sender, relay_lines, now):
+    """Route a sender's new `FANOUT:TO` lines to peer panes (deduped, capped)."""
+    if not relay_lines:
+        return
+    seen = set(sender.setdefault("relay_seen", []))
+    worked = 0
+    for target, text in relay_lines:
+        if worked >= RELAY_MAX_PER_PASS:
+            break
+        if not text:
+            continue
+        digest = hashlib.sha1(
+            f"{target}\x00{text}".encode("utf-8", "replace")).hexdigest()[:16]
+        if digest in seen:
+            continue
+        worked += 1
+        if target.lower() == "@all":
+            bid = sender.get("batch_id")
+            receivers = [r for r in state.get("records", [])
+                         if r.get("kind", "worker") == "worker" and r["id"] != sender["id"]
+                         and r.get("pane_id") and bid and r.get("batch_id") == bid]
+            if not receivers:
+                status = "no-peers"
+            else:
+                results = [relay_deliver(sender, r, text, now) for r in receivers]
+                status = ("delivered" if all(x == "delivered" for x in results)
+                          else "held" if "held" in results else "failed")
+        else:
+            rec = next((r for r in state.get("records", []) if r["id"] == target), None)
+            status = relay_deliver(sender, rec, text, now) if rec is not None else "unknown"
+        record_sent(sender, target, text, status, now)
+        # `held` is not terminal: leave the line unseen so the next pass retries
+        # (per-receiver idempotency skips peers that already received it).
+        if status != "held":
+            seen.add(digest)
+    sender["relay_seen"] = list(seen)[-200:]
+
+
+
+
+def refresh_worker_comms(state, rec):
+    """Fold a worker's FANOUT: trailer into its record and relay TO lines."""
     if not rec.get("want_reports") or not rec.get("pane_id"):
         return
     if rec.get("status") == "reviewing":
         return
-    reports = read_worker_reports(rec["pane_id"])
+    reports, relay_lines = read_worker_trailer(rec["pane_id"])
     if reports:
         rec.setdefault("reports", {}).update(reports)
         rec["reports_at"] = utcnow()
+    relay_worker_messages(state, rec, relay_lines, utcnow())
 
 
 def report_footer():
@@ -902,6 +1014,8 @@ def report_footer():
         "  FANOUT:BLOCKER <what is blocking you>\n"
         "  FANOUT:QUESTION <a question for the orchestrator>\n"
         "  FANOUT:ARTIFACT <path to a file you produced>\n"
+        "  FANOUT:TO <target> <text>   (message a peer worker; target is a record\n"
+        "                              id or @all for every peer in your batch)\n"
         "Emit `FANOUT:STATUS done` when you finish. Keep each line on its own line."
     )
 
@@ -1231,9 +1345,12 @@ def make_record(pane, prompt, kind="worker", parent_id=None,
         "result": "",
         "note": "",
         "messages": [],
+        "messages_sent": [],
+        "relay_seen": [],
         "reports": {},
         "reports_at": None,
         "want_reports": False,
+        "batch_id": None,
         "review_pane": review_pane,
         "review_prompt": review_prompt,
         "review_id": None,
@@ -1339,6 +1456,7 @@ def submit_one(job, stall_s):
         review_prompt=job.get("review_prompt"),
     )
     rec["max_fix_rounds"] = int(job.get("max_fix_rounds") or 0)
+    rec["batch_id"] = job.get("batch_id")
 
     if spawn:
         if job.get("pane"):
@@ -2014,6 +2132,9 @@ def cmd_submit(args):
             return EXIT_ATTENTION
 
     limit = stall_seconds(args.stall_seconds)
+    batch_id = new_id()
+    for job in jobs:
+        job["batch_id"] = batch_id
     # Append-only guard: refuse duplicate active worker or reviewer panes unless --force.
     # The lock spans the guard, prompt I/O and append so two concurrent submits cannot
     # both pass the guard before either record is persisted.
@@ -2148,7 +2269,7 @@ def cmd_status(args):
         revive_found(state, selected, limit)
         # Capture worker -> orchestrator FANOUT: reports even for settled rows.
         for rec in selected:
-            refresh_worker_reports(rec)
+            refresh_worker_comms(state, rec)
         to_refresh = [r for r in selected if not is_settled(r) and r.get("status") != "reviewing"]
         for rec in list(selected):
             child = linked_review_child(state, rec)
@@ -2283,21 +2404,7 @@ def cmd_message(args):
         })
         # The worker starts a fresh turn: re-arm it so wait tracks the new work
         # and a later clean done can be reviewed again.
-        rec["status"] = "working"
-        rec["reason"] = ""
-        rec["evidence"] = ""
-        rec["result"] = "message delivered; awaiting worker activity"
-        rec["note"] = "explicit follow-up message delivered"
-        rec["activity_seen"] = False
-        rec["last_change_at"] = now
-        rec["last_observed_fp"] = None
-        rec["last_screen_fp"] = pane_screen_fp(pane)
-        rec["review_id"] = None
-        rec["review_verdict"] = None
-        rec["review_started_at"] = None
-        rec["review_settled_at"] = now
-        if rec.get("review_pane"):
-            rec["review_status"] = "pending"
+        rearm_worker(rec, baseline, now, note="explicit follow-up message delivered")
         save_state_unlocked(path, state)
         print(f"message delivered to {rec['id']} ({pane}); worker now working")
     return EXIT_OK
@@ -2860,7 +2967,7 @@ def cmd_wait(args):
             active = _wait_active(all_watch, deadlines, now)
             poll_active_panes(active, by_id, limit)
             for rec in all_watch:
-                refresh_worker_reports(rec)
+                refresh_worker_comms(state, rec)
             advance_reviews(state, limit)
             # Include newly created review children in the watch set with same deadline.
             _wait_include_new_children(state, primary_ids, deadlines, watch_ids,
@@ -2952,7 +3059,8 @@ def build_parser():
                                "reviewer's findings and runs a fresh review")
     p_submit.add_argument("--report-footer", action="store_true",
                           help="append a FANOUT:<KIND> reporting contract to each worker "
-                               "prompt and track the lines it emits (worker -> orchestrator)")
+                               "prompt and track the lines it emits (worker -> orchestrator, "
+                               "plus FANOUT:TO for worker -> worker relay)")
     p_submit.add_argument("--stall-seconds", type=float, default=None,
                           help="seconds without state change before stalled (default 300)")
     p_submit.set_defaults(func=cmd_submit)

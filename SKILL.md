@@ -79,6 +79,9 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
    - orch -> worker: `herdr-fanout message --id ID --text TEXT` delivers a
      tracked follow-up via `herdr agent prompt` and re-arms the worker; a blocked
      worker refuses (record settles `needs`, `Message not delivered`).
+   - worker -> worker: the same footer enables `FANOUT:TO <target> <text>` to
+     message a peer (`<target>` is a record id or `@all` in the batch); fan-out
+     routes it via `herdr agent prompt`, holding it while the peer is blocked.
    - a `{{orch_pane}}` builtin carries this orchestrator's pane id in prompts.
 
 ## Pitfalls
