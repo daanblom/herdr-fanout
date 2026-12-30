@@ -1082,6 +1082,20 @@ def maybe_revive_attention(state, rec, limit):
     return not is_settled(rec) or rec.get("status") == "done"
 
 
+def revive_found(state: dict, records: list, limit: float) -> None:
+    """Revive answered `needs` records and their review children in place.
+
+    Shared by the wait and status commands: each record is re-checked once,
+    and its linked review child (if any) is re-checked too so a child that
+    was sitting on its own attention prompt can also resume.
+    """
+    for rec in list(records):
+        maybe_revive_attention(state, rec, limit)
+        child = review_child_for(state, rec)
+        if child is not None:
+            maybe_revive_attention(state, child, limit)
+
+
 # ---------------------------------------------------------------------------
 # Records, submission, and reviewer state machine
 # ---------------------------------------------------------------------------
@@ -1590,6 +1604,21 @@ def _render_field(raw, var_map):
     return render_template(raw, var_map)
 
 
+def _render_or_default(item: dict, key: str, default, var_map: dict,
+                       missing: list) -> object:
+    """Return a rendered JSON job field, or `default` when the key is absent.
+
+    Appends any unresolved placeholders to `missing`. Only values present in
+    the JSON job are template-rendered; a fallback default stays literal.
+    """
+    raw = item.get(key, _MISSING)
+    if raw is _MISSING:
+        return default
+    value, unresolved = _render_field(raw, var_map)
+    missing.extend(unresolved)
+    return value
+
+
 def job_from_json_item(item, file_path, file_vars, cli_vars,
                        default_review_pane, default_review_prompt,
                        default_cwd, default_worktree, default_worktree_base,
@@ -1621,41 +1650,15 @@ def job_from_json_item(item, file_path, file_vars, cli_vars,
         pane, m = _render_field(raw_pane, var_map)
         missing.extend(m)
 
-    raw_rpane = item.get("review_pane", _MISSING)
-    if raw_rpane is _MISSING:
-        rpane = default_review_pane
-    else:
-        rpane, m = _render_field(raw_rpane, var_map)
-        missing.extend(m)
-
-    raw_cwd = item.get("cwd", _MISSING)
-    if raw_cwd is _MISSING:
-        cwd = default_cwd
-    else:
-        cwd, m = _render_field(raw_cwd, var_map)
-        missing.extend(m)
-
-    raw_wt = item.get("worktree", _MISSING)
-    if raw_wt is _MISSING:
-        worktree = default_worktree
-    else:
-        worktree, m = _render_field(raw_wt, var_map)
-        missing.extend(m)
-
-    raw_base = item.get("worktree_base", _MISSING)
-    if raw_base is _MISSING:
-        worktree_base = default_worktree_base
-    else:
-        worktree_base, m = _render_field(raw_base, var_map)
-        missing.extend(m)
+    rpane = _render_or_default(item, "review_pane", default_review_pane, var_map, missing)
+    cwd = _render_or_default(item, "cwd", default_cwd, var_map, missing)
+    worktree = _render_or_default(item, "worktree", default_worktree, var_map, missing)
+    worktree_base = _render_or_default(item, "worktree_base", default_worktree_base,
+                                       var_map, missing)
 
     # spawn: true/false or a kind string; spawn_kind is itself a config field.
-    raw_kind = item.get("spawn_kind", _MISSING)
-    kind_provided = raw_kind is not _MISSING
-    item_kind = default_spawn_kind
-    if kind_provided:
-        item_kind, m = _render_field(raw_kind, var_map)
-        missing.extend(m)
+    kind_provided = item.get("spawn_kind", _MISSING) is not _MISSING
+    item_kind = _render_or_default(item, "spawn_kind", default_spawn_kind, var_map, missing)
 
     raw_spawn = item.get("spawn", _MISSING)
     if raw_spawn is _MISSING:
@@ -1995,11 +1998,7 @@ def cmd_status(args):
         selected = find_records(state, args.id, args.pane)
         # Re-check attention-settled records: if the prompt was answered and
         # the pane moved on, resume tracking instead of leaving them frozen.
-        for rec in list(selected):
-            maybe_revive_attention(state, rec, limit)
-            child = review_child_for(state, rec)
-            if child is not None:
-                maybe_revive_attention(state, child, limit)
+        revive_found(state, selected, limit)
         to_refresh = [r for r in selected if not is_settled(r) and r.get("status") != "reviewing"]
         for rec in list(selected):
             child = linked_review_child(state, rec)
@@ -2427,49 +2426,121 @@ def print_attention(rec):
           f"evidence: {compact(ev, 200)}; NOT answered", file=sys.stderr)
 
 
+def _wait_selection(state: dict, args, limit: float):
+    """Resolve the records to wait on and the review children to watch.
+
+    Returns `(selected, watch_ids, primary_ids, None)` when there is work to
+    do, or `(None, None, None, code)` after printing an early-return message
+    (`code` is the exit code the caller must return).
+    """
+    if args.id:
+        found = find_records(state, args.id, None)
+        if not found:
+            print(f"error: record {args.id} not found", file=sys.stderr)
+            return None, None, None, EXIT_ATTENTION
+        revive_found(state, found, limit)
+        selected = [r for r in found if not is_settled(r)]
+        if not selected:
+            if args.json:
+                print(json.dumps(found, indent=2, ensure_ascii=False))
+            else:
+                print(f"record {args.id} already settled ({found[0].get('status')}); "
+                      "not waited on")
+            return None, None, None, EXIT_OK
+    else:
+        found = find_records(state, None, args.pane)
+        revive_found(state, found, limit)
+        selected = [r for r in found if not is_settled(r)]
+
+    if not selected:
+        if args.json:
+            print(json.dumps([], indent=2))
+        else:
+            print("no outstanding records to wait for")
+        return None, None, None, EXIT_OK
+
+    primary_ids = {r["id"] for r in selected}
+    watch_ids = set(primary_ids)
+    for rec in selected:
+        child = review_child_for(state, rec)
+        if child is not None:
+            watch_ids.add(child["id"])
+    return selected, watch_ids, primary_ids, None
+
+
+def _wait_active(records: list, deadlines: dict, now: float) -> list:
+    """Watched records that are still unsettled and not past their deadline."""
+    return [r for r in records
+            if not is_settled(r) and r.get("status") != "reviewing"
+            and now < deadlines[r["id"]]]
+
+
+def _wait_apply_timeouts(records: list, deadlines: dict, now: float,
+                         timeout_ms: int) -> list:
+    """Mark watched records past their deadline as timed out; return them."""
+    due = [r for r in records
+           if not is_settled(r) and r.get("status") != "reviewing"
+           and now >= deadlines[r["id"]]]
+    for rec in due:
+        rec["status"] = "timeout"
+        rec["reason"] = "Timed out"
+        rec["result"] = f"wait timed out after {timeout_ms}ms"
+        rec["note"] = "no blind re-send; inspect with status"
+    return due
+
+
+def poll_active_panes(active: list, by_id: dict, limit: float) -> None:
+    """Poll each active pane's live agent in parallel and fold results in."""
+    if not active:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(active)) as pool:
+        results = list(pool.map(
+            lambda r: (r["id"], agent_get(r["pane_id"])), active))
+    for rid, (agent, gcode, gmsg) in results:
+        if agent is not None:
+            record_from_agent(by_id[rid], agent, stall_s=limit)
+        else:
+            record_from_agent(by_id[rid], None, error=(gcode, gmsg), stall_s=limit)
+
+
+def _wait_include_new_children(state: dict, primary_ids: set, deadlines: dict,
+                               watch_ids: set, deadline: float) -> None:
+    """Add any review children created this poll under the same deadline."""
+    for rec in state["records"]:
+        if rec.get("parent_id") in primary_ids and rec["id"] not in deadlines:
+            deadlines[rec["id"]] = deadline
+            watch_ids.add(rec["id"])
+
+
+def _print_wait_any(chosen: dict) -> None:
+    print(f"first settled: {chosen['id']} {chosen['pane_id']} "
+          f"{effective_status(chosen)} - {chosen.get('reason') or chosen.get('result', '')}")
+    if effective_status(chosen) == "needs":
+        print(f"  reason: {chosen.get('reason')} | "
+              f"evidence: {compact(chosen.get('evidence') or chosen.get('review_evidence', ''), 200)}; "
+              "NOT answered")
+
+
+def _print_wait_final(primary: list, attention: list) -> None:
+    for rec in primary:
+        print(f"{rec['id']}  {rec['pane_id']:<10} "
+              f"{effective_status(rec):<12} {rec.get('reason') or rec.get('result', '')}")
+    for rec in attention:
+        if effective_status(rec) == "needs":
+            print(f"  reason: {rec.get('reason')} | "
+                  f"evidence: {compact(rec.get('evidence') or rec.get('review_evidence', ''), 200)}; "
+                  "NOT answered")
+        print_attention(rec)
+
+
 def cmd_wait(args):
     path = state_path()
     limit = stall_seconds(args.stall_seconds)
     with state_lock(path):
         state = load_state_unlocked(path)
-        if args.id:
-            found = find_records(state, args.id, None)
-            if not found:
-                print(f"error: record {args.id} not found", file=sys.stderr)
-                return EXIT_ATTENTION
-            for rec in list(found):
-                maybe_revive_attention(state, rec, limit)
-                child = review_child_for(state, rec)
-                if child is not None:
-                    maybe_revive_attention(state, child, limit)
-            selected = [r for r in found if not is_settled(r)]
-            if not selected:
-                if args.json:
-                    print(json.dumps(found, indent=2, ensure_ascii=False))
-                else:
-                    print(f"record {args.id} already settled ({found[0].get('status')}); "
-                          "not waited on")
-                return EXIT_OK
-        else:
-            found = find_records(state, None, args.pane)
-            for rec in list(found):
-                maybe_revive_attention(state, rec, limit)
-                child = review_child_for(state, rec)
-                if child is not None:
-                    maybe_revive_attention(state, child, limit)
-            selected = [r for r in found if not is_settled(r)]
-        if not selected:
-            if args.json:
-                print(json.dumps([], indent=2))
-            else:
-                print("no outstanding records to wait for")
-            return EXIT_OK
-        primary_ids = {r["id"] for r in selected}
-        watch_ids = set(primary_ids)
-        for rec in selected:
-            child = review_child_for(state, rec)
-            if child is not None:
-                watch_ids.add(child["id"])
+        selected, watch_ids, primary_ids, code = _wait_selection(state, args, limit)
+        if code is not None:
+            return code
         save_state_unlocked(path, state)
 
     start = time.monotonic()
@@ -2493,34 +2564,13 @@ def cmd_wait(args):
             for rec in list(all_watch):
                 maybe_revive_attention(state, rec, limit)
             now = time.monotonic()
-            due = [r for r in all_watch
-                   if not is_settled(r) and r.get("status") != "reviewing"
-                   and now >= deadlines[r["id"]]]
-            for rec in due:
-                rec["status"] = "timeout"
-                rec["reason"] = "Timed out"
-                rec["result"] = f"wait timed out after {args.timeout}ms"
-                rec["note"] = "no blind re-send; inspect with status"
-            active = [r for r in all_watch
-                      if not is_settled(r) and r.get("status") != "reviewing"
-                      and now < deadlines[r["id"]]]
-            if active:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(active)) as pool:
-                    results = list(pool.map(
-                        lambda r: (r["id"], agent_get(r["pane_id"])), active))
-                for rid, (agent, gcode, gmsg) in results:
-                    if agent is not None:
-                        record_from_agent(by_id[rid], agent, stall_s=limit)
-                    else:
-                        record_from_agent(by_id[rid], None,
-                                          error=(gcode, gmsg), stall_s=limit)
+            _wait_apply_timeouts(all_watch, deadlines, now, args.timeout)
+            active = _wait_active(all_watch, deadlines, now)
+            poll_active_panes(active, by_id, limit)
             advance_reviews(state, limit)
             # Include newly created review children in the watch set with same deadline.
-            for rec in state["records"]:
-                if rec.get("parent_id") in primary_ids:
-                    if rec["id"] not in deadlines:
-                        deadlines[rec["id"]] = start + timeout_s
-                        watch_ids.add(rec["id"])
+            _wait_include_new_children(state, primary_ids, deadlines, watch_ids,
+                                       start + timeout_s)
             primary = [r for r in state["records"] if r["id"] in primary_ids]
             display = list(primary)
             append_unique(display, [r for r in state["records"] if r["id"] in watch_ids])
@@ -2533,27 +2583,14 @@ def cmd_wait(args):
         if args.any and settled:
             chosen = attention[0] if attention else settled[0]
             if not args.json:
-                print(f"first settled: {chosen['id']} {chosen['pane_id']} "
-                      f"{effective_status(chosen)} - {chosen.get('reason') or chosen.get('result', '')}")
-                if effective_status(chosen) == "needs":
-                    print(f"  reason: {chosen.get('reason')} | "
-                          f"evidence: {compact(chosen.get('evidence') or chosen.get('review_evidence', ''), 200)}; "
-                          "NOT answered")
+                _print_wait_any(chosen)
             code = EXIT_ATTENTION if effective_status(chosen) in ATTENTION else EXIT_OK
             break
 
         all_done = len(settled) == len(primary)
         if all_done or not active:
             if not args.json:
-                for rec in primary:
-                    print(f"{rec['id']}  {rec['pane_id']:<10} "
-                          f"{effective_status(rec):<12} {rec.get('reason') or rec.get('result', '')}")
-                for rec in attention:
-                    if effective_status(rec) == "needs":
-                        print(f"  reason: {rec.get('reason')} | "
-                              f"evidence: {compact(rec.get('evidence') or rec.get('review_evidence', ''), 200)}; "
-                              "NOT answered")
-                    print_attention(rec)
+                _print_wait_final(primary, attention)
             code = (EXIT_ATTENTION if attention
                     else EXIT_TIMEOUT if timed_out else EXIT_OK)
             break
