@@ -10,6 +10,7 @@ temporary real git repositories under /tmp. Run:
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1592,6 +1593,31 @@ class TemplateTests(Base):
         r = self.fanout("submit", "--file", str(f))
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.last_record()["prompt"], "a{{ }}b{{1bad}}c{{x")
+
+
+class VersionTests(Base):
+    ROOT = SCRIPT.parent.parent
+
+    def script_version(self):
+        r = self.fanout("--version")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r.stdout.strip()
+
+    def test_version_flag_prints_name_and_version(self):
+        self.assertRegex(self.script_version(), r"^herdr-fanout \d+\.\d+\.\d+$")
+
+    def test_version_synced_across_skill_and_pyproject(self):
+        script_ver = self.script_version().split()[-1]
+
+        skill = (self.ROOT / "SKILL.md").read_text()
+        m = re.search(r"^version:\s*(\S+)\s*$", skill, re.MULTILINE)
+        self.assertIsNotNone(m, "SKILL.md frontmatter has no version: field")
+        self.assertEqual(m.group(1), script_ver, "SKILL.md version out of sync with --version")
+
+        project = (self.ROOT / "pyproject.toml").read_text()
+        m2 = re.search(r'^version\s*=\s*"([^"]+)"\s*$', project, re.MULTILINE)
+        self.assertIsNotNone(m2, "pyproject.toml [project] version missing")
+        self.assertEqual(m2.group(1), script_ver, "pyproject.toml version out of sync with --version")
 
 
 if __name__ == "__main__":

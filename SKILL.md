@@ -1,7 +1,7 @@
 ---
 name: herdr-fanout
 description: "Use when fanning out prompts to Herdr panes or agents."
-version: 1.1.0
+version: 1.2.0
 author: Hermes Agent
 license: MIT
 metadata:
@@ -116,3 +116,7 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
 - Tests for the script live in `scripts/test_herdr-fanout-worktree.py`
   (stub `herdr`, real temp git repos): run `/usr/bin/python3` on it after any
   edit to the script.
+- Tool version is `herdr-fanout --version`, kept in sync with the `version:`
+  frontmatter above and `pyproject.toml` (a test enforces all three). Lint with
+  `ruff check scripts/` (config in `pyproject.toml`); CI runs lint + tests on
+  3.11/3.13 via `.github/workflows/ci.yml` after editing the script or docs.

@@ -10,6 +10,12 @@ It never answers blocked agents and never re-sends a prompt automatically.
 It is also packaged as a Hermes Agent skill: `SKILL.md` holds the short workflow
 and pitfalls, and `references/HERDR-FANOUT.md` is the full reference.
 
+## Version
+
+```sh
+herdr-fanout --version
+```
+
 ## Requirements
 
 - Python 3.11+ (`/usr/bin/python3` stdlib only; no `jq` needed, though `jq` can
@@ -115,6 +121,16 @@ scripts/test_herdr-fanout-worktree.py  Test suite (stub herdr + temp git repos)
 
 The suite uses a stub `herdr` executable and temporary git repositories; it never
 touches live panes or agents.
+
+## Linting and CI
+
+```sh
+ruff check scripts/
+```
+
+Lint rules and settings live in `pyproject.toml` (`E`, `F`, `W`, `I`;
+line length 120). GitHub Actions runs the test suite on Python 3.11 and 3.13
+and the ruff lint on every push and pull request (`.github/workflows/ci.yml`).
 
 ## License
 

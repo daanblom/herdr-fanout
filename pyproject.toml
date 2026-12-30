@@ -1,0 +1,14 @@
+[project]
+name = "herdr-fanout"
+version = "1.2.0"
+description = "Non-blocking concurrent prompt fan-out for Herdr panes."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]

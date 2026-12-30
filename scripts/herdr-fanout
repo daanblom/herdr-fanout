@@ -50,6 +50,8 @@ import time
 import uuid
 from pathlib import Path
 
+VERSION = "1.2.0"
+
 STATE_ENV = "HERDR_FANOUT_STATE"
 STALL_ENV = "HERDR_FANOUT_STALL_SECONDS"
 WORKTREE_ROOT_ENV = "HERDR_FANOUT_WORKTREE_ROOT"
@@ -2582,6 +2584,8 @@ def build_parser():
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_submit = sub.add_parser("submit", help="submit prompts to panes concurrently")

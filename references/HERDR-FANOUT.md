@@ -73,6 +73,9 @@ herdr-fanout clean --hours 24     # or --all
 herdr-fanout worktree list [--id ID] [--json]
 herdr-fanout worktree merge --id ID [--no-ff|--ff]
 herdr-fanout worktree remove --id ID [--force] [--delete-branch] [--close-workspace]
+
+# Print the tool version (`herdr-fanout <version>`)
+herdr-fanout --version
 ```
 
 Targets must be pane IDs (`w3:p1`), not agent names. Reviewer panes are validated
