@@ -122,6 +122,11 @@ scripts/test_herdr-fanout-worktree.py  Test suite (stub herdr + temp git repos)
 The suite uses a stub `herdr` executable and temporary git repositories; it never
 touches live panes or agents.
 
+It shortens the production poll/verify timings via environment overrides
+(`HERDR_FANOUT_SUBMIT_VERIFY_SEC`, `HERDR_FANOUT_SUBMIT_POLL_SEC`,
+`HERDR_FANOUT_WAIT_POLL_MS`, `HERDR_FANOUT_MIN_WAIT_POLL_SEC`) so a full run is
+about 40s instead of ~75s; the defaults for real use are unchanged.
+
 ## Linting and CI
 
 ```sh

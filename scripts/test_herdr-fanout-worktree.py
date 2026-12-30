@@ -189,6 +189,12 @@ class Base(unittest.TestCase):
         self.env["HERDR_FANOUT_STATE"] = str(self.state)
         self.env["HERDR_FANOUT_WORKTREE_ROOT"] = str(self.wtroot)
         self.env["HERDR_STUB_STATE"] = str(self.tmp / "herdr-stub.json")
+        # Keep the timing knobs short so the suite does not spend most of its
+        # time in poll sleeps; production defaults stay unchanged.
+        self.env["HERDR_FANOUT_SUBMIT_VERIFY_SEC"] = "0.5"
+        self.env["HERDR_FANOUT_SUBMIT_POLL_SEC"] = "0.02"
+        self.env["HERDR_FANOUT_WAIT_POLL_MS"] = "20"
+        self.env["HERDR_FANOUT_MIN_WAIT_POLL_SEC"] = "0.02"
         self.env["GIT_CONFIG_GLOBAL"] = str(self.tmp / "gitconfig-none")
         self.env["GIT_CONFIG_SYSTEM"] = str(self.tmp / "gitconfig-none")
         self.env["GIT_AUTHOR_NAME"] = self.env["GIT_COMMITTER_NAME"] = "Test"

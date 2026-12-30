@@ -52,6 +52,18 @@ from pathlib import Path
 
 VERSION = "1.2.0"
 
+
+def _env_num(name, default, cast=float):
+    """Read a numeric timing override from the environment, else `default`."""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return cast(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 STATE_ENV = "HERDR_FANOUT_STATE"
 STALL_ENV = "HERDR_FANOUT_STALL_SECONDS"
 WORKTREE_ROOT_ENV = "HERDR_FANOUT_WORKTREE_ROOT"
@@ -75,10 +87,11 @@ class UsageError(Exception):
     """CLI usage error (argparse-style): reported with exit code 2."""
 
 
-SUBMIT_VERIFY_SEC = 5.0
-SUBMIT_POLL_SEC = 0.4
+SUBMIT_VERIFY_SEC = _env_num("HERDR_FANOUT_SUBMIT_VERIFY_SEC", 5.0)
+SUBMIT_POLL_SEC = _env_num("HERDR_FANOUT_SUBMIT_POLL_SEC", 0.4)
 WAIT_DEFAULT_TIMEOUT_MS = 60000
-WAIT_DEFAULT_POLL_MS = 1500
+WAIT_DEFAULT_POLL_MS = _env_num("HERDR_FANOUT_WAIT_POLL_MS", 1500, int)
+MIN_WAIT_POLL_SEC = _env_num("HERDR_FANOUT_MIN_WAIT_POLL_SEC", 0.2)
 DEFAULT_STALL_SECONDS = 300.0
 
 ACTIVE = frozenset({"submitted_unverified", "working", "reviewing"})
@@ -2544,7 +2557,7 @@ def cmd_wait(args):
         save_state_unlocked(path, state)
 
     start = time.monotonic()
-    poll_s = max(0.2, args.poll_ms / 1000.0)
+    poll_s = max(MIN_WAIT_POLL_SEC, args.poll_ms / 1000.0)
     timeout_s = max(0.0, args.timeout / 1000.0)
     deadlines = {rid: start + timeout_s for rid in watch_ids}
 

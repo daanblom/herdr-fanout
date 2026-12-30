@@ -620,3 +620,9 @@ no live agents):
 ```sh
 /usr/bin/python3 ~/.hermes/profiles/herdr-orch/skills/herdr-fanout/scripts/test_herdr-fanout-worktree.py
 ```
+
+The suite overrides the production poll/verify timings through environment
+variables so it does not spend most of its time in poll sleeps (defaults are
+unchanged for real use): `HERDR_FANOUT_SUBMIT_VERIFY_SEC` (5.0),
+`HERDR_FANOUT_SUBMIT_POLL_SEC` (0.4), `HERDR_FANOUT_WAIT_POLL_MS` (1500) and
+`HERDR_FANOUT_MIN_WAIT_POLL_SEC` (0.2).
