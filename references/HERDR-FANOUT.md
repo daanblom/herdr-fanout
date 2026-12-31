@@ -632,7 +632,11 @@ re-delivers after the sender record is cleaned. The sender records each line in
 `messages_sent` (`to`, `text`, `sent_at`, `status`), the receiver in `messages`
 (`from`, `text`, `sent_at`, `source: "relay"`). At most `RELAY_MAX_PER_PASS`
 (5) new lines per sender per pass, each capped to `RELAY_TEXT_LIMIT` (300)
-characters, with a bounded `relay_seen` (last 200) idempotency set.
+characters, with a bounded `relay_seen` (last 200) idempotency set. A `FANOUT:TO`
+line whose target is not a peer record id or `@all` (for example an agent that
+echoes the literal `<target> <text>` example from the footer) is ignored, and a
+report value wrapped in angle brackets (`<...>`) is treated as an echoed
+placeholder, not a real report.
 
 ## Auto-fix rounds (`--max-fix-rounds`)
 

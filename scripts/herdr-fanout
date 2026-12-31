@@ -83,6 +83,10 @@ REPORT_RE = re.compile(
 REPORT_KINDS = ("STATUS", "NOTE", "BLOCKER", "QUESTION", "ARTIFACT")
 # Worker -> peer relay line: `FANOUT:TO <target> <text>`.
 RELAY_RE = re.compile(r"^\s*FANOUT:\s*TO\s+(\S+)\s+(.*)$", re.IGNORECASE)
+# A relay target is a batch peer record id (`f` + 8 hex) or `@all`. Anything
+# else (e.g. the literal `<target> <text>` example some agents echo verbatim
+# from the footer contract) is ignored, not logged as an unknown target.
+RELAY_TARGET_RE = re.compile(r"^(?:@all|f[0-9a-f]{8})$", re.IGNORECASE)
 RELAY_MAX_PER_PASS = 5
 RELAY_TEXT_LIMIT = 300
 
@@ -881,11 +885,17 @@ def read_worker_trailer(pane):
     for line in text.splitlines():
         m = RELAY_RE.match(line)
         if m:
-            relay.append((m.group(1), compact(m.group(2).strip(), RELAY_TEXT_LIMIT)))
+            target = m.group(1)
+            if not RELAY_TARGET_RE.match(target):
+                continue  # ignore echoed placeholders like `<target>` / `<all>`
+            relay.append((target, compact(m.group(2).strip(), RELAY_TEXT_LIMIT)))
             continue
         m = REPORT_RE.match(line)
         if m:
-            reports[m.group(1).upper()] = compact(m.group(2).strip(), 200)
+            value = compact(m.group(2).strip(), 200)
+            if value.startswith("<") and value.endswith(">"):
+                continue  # echoed contract placeholder, not a real report
+            reports[m.group(1).upper()] = value
     return reports, relay
 
 
