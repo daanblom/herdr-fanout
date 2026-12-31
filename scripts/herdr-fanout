@@ -2281,6 +2281,9 @@ def cmd_status(args):
         append_unique(display, [c for r in selected
                                 for c in (linked_review_child(state, r),) if c])
         save_state_unlocked(path, state)
+    if getattr(args, "notify", False):
+        for rec in display:
+            maybe_notify(rec)
     if args.json:
         print(json.dumps(display, indent=2, ensure_ascii=False))
     else:
@@ -2292,6 +2295,8 @@ def cmd_status(args):
                       "NOT answered", file=sys.stderr)
         for rec in display:
             print_reports(rec)
+        for rec in display:
+            print_comms(rec)
     return EXIT_OK
 
 
@@ -2823,6 +2828,26 @@ def print_reports(rec):
     print(f"REPORT {rec['id']} ({rec['pane_id']}): {compact(parts, 300)}")
 
 
+def print_comms(rec):
+    """Surface messaging traffic for a record: outgoing relay + inbound lines."""
+    for m in (rec.get("messages_sent") or [])[-4:]:
+        print(f"RELAY {rec['id']} ({rec['pane_id']}) -> {m.get('to')} "
+              f"[{m.get('status')}]: {compact(m.get('text', ''), 120)}")
+    for m in (rec.get("messages") or [])[-4:]:
+        print(f"MSG {rec['id']} ({rec['pane_id']}) <- {m.get('from') or 'orch'} "
+              f"[{m.get('source') or 'message'}]: {compact(m.get('text', ''), 120)}")
+
+
+def maybe_notify(rec):
+    """Fire a Herdr toast when a record needs attention (opt-in via --notify)."""
+    if effective_status(rec) not in ATTENTION:
+        return
+    body = compact(f"{rec['id']} ({rec['pane_id']}): "
+                   f"{rec.get('reason') or rec.get('result', '')}", 160)
+    herdr_call(["notification", "show", "herdr-fanout needs attention",
+                "--body", body, "--sound", "request"], timeout=5.0)
+
+
 def _wait_selection(state: dict, args, limit: float):
     """Resolve the records to wait on and the review children to watch.
 
@@ -2999,6 +3024,9 @@ def cmd_wait(args):
         nearest = min(deadlines[r["id"]] - time.monotonic() for r in active)
         time.sleep(min(poll_s, max(0.05, nearest)))
 
+    if getattr(args, "notify", False):
+        for rec in display:
+            maybe_notify(rec)
     if args.json:
         print(json.dumps(display, indent=2, ensure_ascii=False))
     return code
@@ -3075,6 +3103,8 @@ def build_parser():
     p_status.add_argument("--stall-seconds", type=float, default=None,
                           help="seconds without state change before stalled (default 300)")
     p_status.add_argument("--json", action="store_true", help="print JSON")
+    p_status.add_argument("--notify", action="store_true",
+                          help="fire a Herdr toast for records that need attention")
     p_status.set_defaults(func=cmd_status)
 
     p_review = sub.add_parser(
@@ -3103,6 +3133,8 @@ def build_parser():
     p_wait.add_argument("--stall-seconds", type=float, default=None,
                         help="seconds without state change before stalled (default 300)")
     p_wait.add_argument("--json", action="store_true", help="print final records as JSON")
+    p_wait.add_argument("--notify", action="store_true",
+                        help="fire a Herdr toast for records that need attention")
     p_wait.set_defaults(func=cmd_wait)
 
     p_list = sub.add_parser("list", help="list tracked records without calling herdr")

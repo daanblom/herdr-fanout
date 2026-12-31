@@ -172,6 +172,15 @@ if argv and argv[0] == "agent":
         sys.exit(0)
     if sub == "explain":
         out({"result": {}})
+if argv and argv[0] == "notification":
+    sub = argv[1] if len(argv) > 1 else ""
+    if sub == "show":
+        title = argv[2] if len(argv) > 2 else ""
+        body, _ = take(argv[2:], "--body")
+        state.setdefault("notifications", []).append(
+            {"title": title, "body": body})
+        save(state)
+    out({"result": {}})
 out({"result": {}})
 '''
 
@@ -1734,6 +1743,28 @@ class CommTests(StubOverrides):
         self.assertEqual(row["reason"], "Message not delivered")
         self.assertIn("agent_blocked", row["evidence"])
         self.assertEqual(row.get("messages", []), [])
+
+    def test_status_notify_toasts_records_needing_attention(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "A")
+        rec = self.records()[-1]
+        self.set_record(rec["id"], status="working")
+        self.set_agent_override("w1:p1", agent_status="blocked")
+        self.fanout("status", "--id", rec["id"])
+        self.assertEqual(self.stub_state().get("notifications", []), [])
+        self.fanout("status", "--id", rec["id"], "--notify")
+        notifs = self.stub_state().get("notifications", [])
+        self.assertTrue(any("herdr-fanout" in n["title"] for n in notifs))
+        self.assertTrue(any(rec["id"] in (n.get("body") or "") for n in notifs))
+
+    def test_wait_notify_flag_toasts(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "A")
+        rec = self.records()[-1]
+        self.set_record(rec["id"], status="working")
+        self.set_agent_override("w1:p1", agent_status="blocked")
+        r = self.fanout("wait", "--id", rec["id"], "--timeout", "2000", "--notify")
+        self.assertIn(r.returncode, (0, 1), r.stderr + r.stdout)
+        notifs = self.stub_state().get("notifications", [])
+        self.assertTrue(any("herdr-fanout" in n["title"] for n in notifs))
 
 
 class RelayTests(StubOverrides):

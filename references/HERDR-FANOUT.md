@@ -605,6 +605,19 @@ A `{{orch_pane}}` builtin (this orchestrator's own pane, from `HERDR_PANE_ID`)
 is available in prompts so a hermes-kind worker could message the orchestrator
 back with `herdr agent prompt {{orch_pane}} ...` if instructed to.
 
+**Seeing the traffic.** `status` and `wait` print one line per recent relayed
+or delivered message so the orchestrator can follow the conversation without
+reading `--json`: `RELAY <id> (<pane>) -> <to> [<status>]: <text>` for outgoing
+relay lines and `MSG <id> (<pane>) <- <from> [<source>]: <text>` for inbound
+messages (at most the last four of each per record).
+
+**Attention toasts (`--notify`).** Both `status --notify` and `wait --notify`
+fire a Herdr toast (`herdr notification show ...`, sound `request`) for each
+displayed record whose effective status is in the attention set, with the
+record id/pane and reason as the body. It is opt-in and fires at the command
+boundary, so `wait --notify` pings once when it returns and `status --notify`
+pings on each invocation that still has attention records.
+
 **Worker -> worker (relay).** The same opt-in trailer carries
 `FANOUT:TO <target> <text>` lines to message a peer. `<target>` is another
 worker record id, or `@all` for every other worker submitted in the same batch

@@ -83,6 +83,8 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
      message a peer (`<target>` is a record id or `@all` in the batch); fan-out
      routes it via `herdr agent prompt`, holding it while the peer is blocked.
    - a `{{orch_pane}}` builtin carries this orchestrator's pane id in prompts.
+   - `status`/`wait` print `RELAY`/`MSG` lines for the traffic, and `--notify`
+     fires a Herdr toast for records that need attention.
 
 ## Pitfalls
 
