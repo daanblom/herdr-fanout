@@ -107,6 +107,17 @@ single prompt, ordinary background commands, or reads (`herdr agent read`).
   review child (use `--force` if the worker pane is still active).
   Codex in a spawn worktree also prompts approval for `.venv/bin/pip install`
   (network) and for `git add/commit`; inspect and answer those in the pane.
+- **A freshly SPAWNed `hermes` worker can swallow `agent prompt`.** The tool
+  sends the (multi-line) text + Enter in one `herdr agent prompt <pane> <text>`
+  (15s, no `--wait`), but on a just-started hermes TUI the prompt can land in the
+  composer as a bracketed paste and start no turn: `submit` reports
+  `submitted_unverified`, the record revision stays at the baseline, and
+  `agent explain` keeps showing `idle` with the pasted text visible. This is
+  correlated with a cold hermes startup racing the submission. Remedy: read the
+  pane (`herdr agent read <pane> --source visible`); if the composer still holds
+  the prompt, commit it with `herdr agent send-keys <pane> enter`. Always confirm
+  a spawn worker actually shows `Working…` before trusting a `done`/`idle`
+  settlement; a small first prompt or a short delay before prompting reduces it.
 - Reviewer panes must actually exist and hold an agent when the review starts.
   `agent_not_found` means the pane vanished (closed pane/session), not a fanout
   bug; recreate the reviewer (prefer a workspace or a pane outside the user's
