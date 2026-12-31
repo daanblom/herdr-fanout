@@ -116,7 +116,10 @@ herdr-fanout submit --report-footer --pane w1:p1 --prompt "build it"
   worker pane and re-arms it
 - Worker <-> worker relay: the same footer also enables `FANOUT:TO <target>
   <text>` to message a peer worker (record id or `@all` in the batch); fan-out
-  routes it via `herdr agent prompt`, never injecting into a blocked pane
+  routes it via `herdr agent prompt`, never injecting into a blocked pane. A
+  line whose target is neither a record id nor `@all` (for example an agent that
+  echoes the literal `<target> <text>` example) is ignored, and a report value
+  wrapped in `<...>` is treated as an echoed placeholder, not a real report
 - `status`/`wait` surface the traffic (`RELAY`/`MSG` lines) and accept
   `--notify` to fire a Herdr toast for records that need attention
 - Explicit `worktree list` / `merge` / `remove` helpers (never automatic)
