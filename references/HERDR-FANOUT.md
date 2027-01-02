@@ -507,8 +507,13 @@ settled and ignored, unless the `needs` re-check just revived it).
 
 The status table includes `KIND`, `DIR`, `REVIEW`, and `REASON` columns and prints
 evidence lines for `needs` and failed/attention reviews. `DIR` shows the
-worktree path when present, otherwise the configured cwd, or `-`. `--json`
-includes all cwd, worktree, and review fields.
+worktree path relative to the worktree root (`worktrees/<id>`) when present,
+otherwise the configured cwd, or `-`. `--json` includes all cwd, worktree, and
+review fields. Detail lines (`NOTE`, `REPORT`, `MSG`, `RELAY`) print *above* the
+table so the table stays at the bottom of the output; `REPORT`/`MSG`/`RELAY` lines
+are limited to the last 24h (`HERDR_FANOUT_COMM_WINDOW_HOURS`, 0 disables the
+window), while `NOTE` lines show for merge outcomes, attention records and recent
+records (e.g. `NOTE f8fe93b46 (wN:p1): merged herdr-fanout/f8fe93b46 into master`).
 
 ## Fresh-eyes reviewer
 
@@ -609,7 +614,8 @@ back with `herdr agent prompt {{orch_pane}} ...` if instructed to.
 or delivered message so the orchestrator can follow the conversation without
 reading `--json`: `RELAY <id> (<pane>) -> <to> [<status>]: <text>` for outgoing
 relay lines and `MSG <id> (<pane>) <- <from> [<source>]: <text>` for inbound
-messages (at most the last four of each per record).
+messages (at most the last four of each per record, within the 24h comm window;
+older settled records keep their traffic in `--json` but do not clutter the table).
 
 **Attention toasts (`--notify`).** Both `status --notify` and `wait --notify`
 fire a Herdr toast (`herdr notification show ...`, sound `request`) for each

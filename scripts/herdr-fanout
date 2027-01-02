@@ -68,6 +68,7 @@ def _env_num(name, default, cast=float):
 
 STATE_ENV = "HERDR_FANOUT_STATE"
 STALL_ENV = "HERDR_FANOUT_STALL_SECONDS"
+COMM_WINDOW_ENV = "HERDR_FANOUT_COMM_WINDOW_HOURS"
 WORKTREE_ROOT_ENV = "HERDR_FANOUT_WORKTREE_ROOT"
 DEFAULT_STATE = Path("~/.local/state/herdr-fanout/state.json")
 DEFAULT_WORKTREE_ROOT = Path("~/.local/state/herdr-fanout/worktrees")
@@ -2192,6 +2193,20 @@ def cmd_submit(args):
 # Status / list / clean
 # ---------------------------------------------------------------------------
 
+def display_dir(rec):
+    """Compact DIR cell: show worktree paths relative to the worktree root so
+    `worktrees/<id>` survives the column width instead of the shared prefix."""
+    path = rec.get("worktree_path") or rec.get("cwd")
+    if not path:
+        return "-"
+    root = worktree_root()
+    try:
+        rel = Path(path).expanduser().resolve(strict=False).relative_to(root)
+    except (OSError, ValueError):
+        return str(path)
+    return "worktrees" if str(rel) == "." else f"worktrees/{rel}"
+
+
 def format_table(records):
     cols = [
         ("ID", "id", 11),
@@ -2214,7 +2229,7 @@ def format_table(records):
         cells = []
         for _, key, width in cols:
             if key == "__target_dir__":
-                val = rec.get("worktree_path") or rec.get("cwd")
+                val = display_dir(rec)
             else:
                 val = rec.get(key)
             if val is None:
@@ -2297,16 +2312,24 @@ def cmd_status(args):
     if args.json:
         print(json.dumps(display, indent=2, ensure_ascii=False))
     else:
-        print(format_table(display) if display else "no matching records")
-        for rec in display:
-            if effective_status(rec) == "needs":
-                print(f"NEEDS {rec['id']} ({rec['pane_id']}): {rec.get('reason', '')} | "
-                      f"{compact(rec.get('evidence') or rec.get('review_evidence', ''), 200)}; "
-                      "NOT answered", file=sys.stderr)
-        for rec in display:
-            print_reports(rec)
-        for rec in display:
-            print_comms(rec)
+        if not display:
+            print("no matching records")
+        else:
+            for rec in display:
+                if effective_status(rec) == "needs":
+                    print(f"NEEDS {rec['id']} ({rec['pane_id']}): {rec.get('reason', '')} | "
+                          f"{compact(rec.get('evidence') or rec.get('review_evidence', ''), 200)}; "
+                          "NOT answered", file=sys.stderr)
+            cutoff = comm_cutoff()
+            for rec in display:
+                print_note(rec, cutoff)
+            for rec in display:
+                print_reports(rec, cutoff)
+            for rec in display:
+                print_comms(rec, cutoff)
+            # The table goes last so it is what stays visible at the bottom of
+            # the terminal after any older detail lines above it.
+            print(format_table(display))
     return EXIT_OK
 
 
@@ -2829,21 +2852,62 @@ def print_attention(rec):
           f"evidence: {compact(ev, 200)}; NOT answered", file=sys.stderr)
 
 
-def print_reports(rec):
+def comm_cutoff():
+    """Earliest timestamp for detail lines (REPORT/MSG/RELAY) printed by status.
+
+    Old settled records keep their traffic forever; without a window a long-lived
+    state file buries the table under stale lines. Setting the env var to 0
+    disables the filter and shows all traffic.
+    """
+    hours = _env_num(COMM_WINDOW_ENV, 24.0)
+    if hours <= 0:
+        return None
+    return dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+
+
+def _is_recent(ts, cutoff):
+    if cutoff is None:
+        return True
+    parsed = parse_iso(ts)
+    return parsed is None or parsed >= cutoff
+
+
+def print_note(rec, cutoff=None):
+    """Print a record's note when it is still relevant: recent records, records
+    needing attention, and merge outcomes (e.g. merged into master) stay visible;
+    stale cleanup notes on old settled records are dropped."""
+    note = (rec.get("note") or "").strip()
+    if not note:
+        return
+    relevant = (effective_status(rec) in ATTENTION
+                or rec.get("merged_at")
+                or _is_recent(rec.get("last_seen_at"), cutoff))
+    if not relevant:
+        return
+    print(f"NOTE {rec['id']} ({rec['pane_id']}): {compact(note, 200)}")
+
+
+def print_reports(rec, cutoff=None):
     """Print a worker's FANOUT: trailer lines, if any, one summary line."""
     reports = rec.get("reports") or {}
     if not reports:
+        return
+    if not _is_recent(rec.get("reports_at") or rec.get("last_seen_at"), cutoff):
         return
     parts = " | ".join(f"{k}={v}" for k, v in reports.items())
     print(f"REPORT {rec['id']} ({rec['pane_id']}): {compact(parts, 300)}")
 
 
-def print_comms(rec):
-    """Surface messaging traffic for a record: outgoing relay + inbound lines."""
-    for m in (rec.get("messages_sent") or [])[-4:]:
+def print_comms(rec, cutoff=None):
+    """Surface recent messaging traffic for a record: outgoing relay + inbound."""
+    sent = [m for m in (rec.get("messages_sent") or [])
+            if _is_recent(m.get("sent_at"), cutoff)][-4:]
+    for m in sent:
         print(f"RELAY {rec['id']} ({rec['pane_id']}) -> {m.get('to')} "
               f"[{m.get('status')}]: {compact(m.get('text', ''), 120)}")
-    for m in (rec.get("messages") or [])[-4:]:
+    received = [m for m in (rec.get("messages") or [])
+                if _is_recent(m.get("sent_at"), cutoff)][-4:]
+    for m in received:
         print(f"MSG {rec['id']} ({rec['pane_id']}) <- {m.get('from') or 'orch'} "
               f"[{m.get('source') or 'message'}]: {compact(m.get('text', ''), 120)}")
 

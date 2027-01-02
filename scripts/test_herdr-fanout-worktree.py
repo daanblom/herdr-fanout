@@ -1145,6 +1145,13 @@ class StubOverrides(Base):
     def age_last_seen(self, rid, seconds):
         self._age(rid, "last_seen_at", seconds)
 
+    def set_report_output(self, pane, text):
+        p = Path(self.env["HERDR_STUB_STATE"])
+        st = json.loads(p.read_text()) if p.exists() else {
+            "workspaces": [], "agents": [], "prompts": [], "seq": 1}
+        st.setdefault("report_override", {})[pane] = text
+        p.write_text(json.dumps(st))
+
     def submit_ok(self, *args):
         r = self.fanout("submit", *args)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
@@ -1320,6 +1327,58 @@ class StatusTests(StubOverrides):
         self.assertEqual(rec["status"], "working")  # not stalled
         self.assertEqual(rec["result"], "working (screen activity observed)")
         self.assertNotEqual(rec["last_screen_fp"], "stale-fingerprint")
+
+    def test_table_is_printed_last_after_detail_lines(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "a", "--report-footer",
+                       "--pane", "w2:p1", "--prompt", "b")
+        self.set_report_output("w1:p1", "FANOUT:STATUS done\n")
+        rid = self.by_pane("w1:p1")["id"]
+        r = self.fanout("status", "--id", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("REPORT", r.stdout)
+        self.assertLess(r.stdout.index("REPORT"), r.stdout.index("ID "))
+
+    def test_worktree_dir_shows_relative_worktree_path(self):
+        rec = self.submit_worktree()
+        r = self.fanout("status", "--id", rec["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("worktrees/" + rec["id"], r.stdout)
+
+    def test_note_line_printed_for_merged_record(self):
+        rec = self.submit_worktree()
+        self.commit_in_worktree(rec, "b.txt", "hi\n")
+        r = self.fanout("worktree", "merge", "--id", rec["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.set_record(rec["id"], note="merged x into main",
+                        merged_at="2020-01-01T00:00:00+00:00")
+        r = self.fanout("status", "--id", rec["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("NOTE", r.stdout)
+        self.assertIn("merged x into main", r.stdout)
+
+    def test_old_comm_traffic_suppressed_by_window(self):
+        self.submit_ok("--pane", "w1:p1", "--prompt", "a", "--report-footer")
+        rid = self.by_pane("w1:p1")["id"]
+        self.set_record(
+            rid, reports={"STATUS": "done"},
+            reports_at="2020-01-01T00:00:00+00:00",
+            last_seen_at="2020-01-01T00:00:00+00:00",
+            messages=[{"text": "old message", "sent_at": "2020-01-01T00:00:00+00:00"}],
+            messages_sent=[{"to": "@all", "text": "old relay",
+                            "sent_at": "2020-01-01T00:00:00+00:00",
+                            "status": "delivered"}])
+        r = self.fanout("status", "--id", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("old message", r.stdout)
+        self.assertNotIn("old relay", r.stdout)
+        # HERDR_FANOUT_COMM_WINDOW_HOURS=0 disables the window.
+        env = dict(self.env, HERDR_FANOUT_COMM_WINDOW_HOURS="0")
+        r = subprocess.run([sys.executable, str(SCRIPT), "status", "--id", rid],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("old message", r.stdout)
+        self.assertIn("old relay", r.stdout)
 
 
 class CleanTests(StubOverrides):
