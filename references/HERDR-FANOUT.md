@@ -508,7 +508,9 @@ settled and ignored, unless the `needs` re-check just revived it).
 The status table includes `KIND`, `DIR`, `REVIEW`, and `REASON` columns and prints
 evidence lines for `needs` and failed/attention reviews. `DIR` shows the
 worktree path relative to the worktree root (`worktrees/<id>`) when present,
-otherwise the configured cwd, or `-`. `--json` includes all cwd, worktree, and
+otherwise the configured cwd, or `-`. A plain-pane follow-up submitted to a pane
+that hosts a worktree record (no `worktree_path` of its own) shows that
+worktree annotated as `@worktrees/<id>`. `--json` includes all cwd, worktree, and
 review fields. Detail lines (`NOTE`, `REPORT`, `MSG`, `RELAY`) print *above* the
 table so the table stays at the bottom of the output; `REPORT`/`MSG`/`RELAY` lines
 are limited to the last 24h (`HERDR_FANOUT_COMM_WINDOW_HOURS`, 0 disables the

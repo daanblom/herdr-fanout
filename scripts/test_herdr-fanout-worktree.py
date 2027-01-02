@@ -1356,6 +1356,15 @@ class StatusTests(StubOverrides):
         self.assertIn("NOTE", r.stdout)
         self.assertIn("merged x into main", r.stdout)
 
+    def test_same_pane_followup_annotated_with_worktree(self):
+        rec = self.submit_worktree()
+        self.submit_ok("--pane", rec["pane_id"], "--prompt", "follow up")
+        follow = [r for r in self.records() if r["pane_id"] == rec["pane_id"]][-1]
+        self.assertIsNone(follow.get("worktree_path"))
+        r = self.fanout("status", "--id", follow["id"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("@worktrees/" + rec["id"], r.stdout)
+
     def test_old_comm_traffic_suppressed_by_window(self):
         self.submit_ok("--pane", "w1:p1", "--prompt", "a", "--report-footer")
         rid = self.by_pane("w1:p1")["id"]

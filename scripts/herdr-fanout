@@ -2193,21 +2193,51 @@ def cmd_submit(args):
 # Status / list / clean
 # ---------------------------------------------------------------------------
 
-def display_dir(rec):
-    """Compact DIR cell: show worktree paths relative to the worktree root so
-    `worktrees/<id>` survives the column width instead of the shared prefix."""
-    path = rec.get("worktree_path") or rec.get("cwd")
-    if not path:
-        return "-"
+def relative_worktree_path(path):
+    """Return `worktrees/<id>` for paths under the worktree root, else None."""
     root = worktree_root()
     try:
         rel = Path(path).expanduser().resolve(strict=False).relative_to(root)
     except (OSError, ValueError):
-        return str(path)
+        return None
     return "worktrees" if str(rel) == "." else f"worktrees/{rel}"
 
 
-def format_table(records):
+def pane_worktree_refs(records):
+    """Map pane_id -> latest record with a worktree submitted on that pane.
+
+    A plain-pane follow-up (`submit --pane X` on a pane that hosts a worktree
+    worker) belongs to that worktree even though the follow-up record itself has
+    no worktree fields; status annotates its DIR as `@worktrees/<id>`.
+    """
+    refs = {}
+    for rec in records:
+        if rec.get("pane_id") and rec.get("worktree_path"):
+            refs[rec["pane_id"]] = rec
+    return refs
+
+
+def display_dir(rec, worktree_refs=None):
+    """Compact DIR cell: show worktree paths relative to the worktree root so
+    `worktrees/<id>` survives the column width instead of the shared prefix.
+
+    Records without their own worktree/cwd that share a pane with a worktree
+    record show that worktree prefixed with `@`.
+    """
+    path = rec.get("worktree_path") or rec.get("cwd")
+    if path:
+        return relative_worktree_path(path) or str(path)
+    ref = (worktree_refs or {}).get(rec.get("pane_id"))
+    if ref is not None and ref.get("worktree_path"):
+        rel = relative_worktree_path(ref["worktree_path"])
+        if rel:
+            return f"@{rel}"
+    return "-"
+
+
+def format_table(records, worktree_refs=None):
+    if worktree_refs is None:
+        worktree_refs = pane_worktree_refs(records)
     cols = [
         ("ID", "id", 11),
         ("PANE", "pane_id", 10),
@@ -2229,7 +2259,7 @@ def format_table(records):
         cells = []
         for _, key, width in cols:
             if key == "__target_dir__":
-                val = display_dir(rec)
+                val = display_dir(rec, worktree_refs)
             else:
                 val = rec.get(key)
             if val is None:
@@ -2305,6 +2335,7 @@ def cmd_status(args):
         display = list(selected)
         append_unique(display, [c for r in selected
                                 for c in (linked_review_child(state, r),) if c])
+        refs = pane_worktree_refs(state.get("records", []))
         save_state_unlocked(path, state)
     if getattr(args, "notify", False):
         for rec in display:
@@ -2329,7 +2360,7 @@ def cmd_status(args):
                 print_comms(rec, cutoff)
             # The table goes last so it is what stays visible at the bottom of
             # the terminal after any older detail lines above it.
-            print(format_table(display))
+            print(format_table(display, refs))
     return EXIT_OK
 
 
